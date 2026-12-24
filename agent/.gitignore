@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+
+# Runtime incident case files and generated reports may contain operational data.
+cases/
+reports/*.json
+reports/*.html

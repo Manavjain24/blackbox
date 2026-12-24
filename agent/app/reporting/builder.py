@@ -1,0 +1,164 @@
+"""Build and validate machine-readable incident reports."""
+from __future__ import annotations
+
+from typing import Any, Protocol, TypeVar
+
+from pydantic import BaseModel
+
+from app.casefile.store import CaseFile
+from app.contracts import (
+    HypothesisStatus,
+    IncidentReport,
+    IncidentStatus,
+    InvestigationResult,
+)
+from app.investigator import EvidenceReferenceError
+from app.models.gateway import ModelProviderError, ModelRole
+from app.reporting.validation import validate_report_evidence
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class ReporterModel(Protocol):
+    def generate(self, role: ModelRole, payload: dict[str, Any], response_type: type[T]) -> T: ...
+
+
+def baseline_report(case: CaseFile, result: InvestigationResult) -> IncidentReport:
+    confirmed = result.root_cause is not None
+    rejected = [item.statement for item in result.hypotheses
+                if item.status == HypothesisStatus.REFUTED]
+    missing = (
+        [
+            "Worker-level log confirmation was not collected in the bounded investigation.",
+            "A successful recovery run and watermark catch-up after the configuration change.",
+        ]
+        if confirmed
+        else ["Causal evidence linking the observed symptoms to a specific change or dependency."]
+    )
+    return IncidentReport(
+        incident_id=case.incident.id,
+        status=IncidentStatus.DIAGNOSED if confirmed else IncidentStatus.UNDETERMINED,
+        severity=case.incident.severity,
+        title=case.incident.title,
+        what_happened=case.incident.summary or result.diagnosis,
+        affected=case.incident.service,
+        started_at=min((signal.observed_at for signal in case.incident.signals), default=None),
+        causal_chain=_causal_chain(case) if confirmed else [],
+        root_cause=result.root_cause,
+        diagnosis=result.diagnosis,
+        confidence=result.confidence,
+        severity_reason=f"Detector classified the incident as {case.incident.severity.value}.",
+        blast_radius=case.incident.service,
+        supporting_evidence_ids=result.supporting_evidence_ids,
+        contradicting_evidence_ids=result.contradicting_evidence_ids,
+        evidence=list(case.evidence),
+        observed_fact_ids=[item.id for item in case.evidence],
+        inference=("Root cause confirmed by corroborating evidence." if confirmed
+                   else "A stale-data symptom is observed; the cause remains unresolved."),
+        confirmed_root_cause=confirmed,
+        hypotheses=list(result.hypotheses),
+        rejected_alternatives=rejected,
+        missing_evidence=missing,
+        human_next_steps=(
+            ["Review the timeout change record and confirm the intended service timeout.",
+             "Verify recovery with a successful pipeline run and a current data watermark."]
+            if confirmed else
+            ["Inspect upstream job and service logs around the first stale watermark.",
+             "Check configuration and permission audit records for the affected time window."]
+        ),
+        investigation_steps=list(result.steps),
+    )
+
+
+def _causal_chain(case: CaseFile) -> list[str]:
+    config = next((item for item in case.evidence
+                   if item.category.value == "configuration"
+                   and item.content.get("changed_before_failure")), None)
+    pipeline = next((item for item in case.evidence
+                     if item.category.value == "pipeline_history"), None)
+    freshness = next((item for item in case.evidence
+                      if item.category.value == "data_freshness"), None)
+    chain = []
+    if config:
+        chain.append(
+            f"{config.content.get('setting', 'A setting')} changed from "
+            f"{config.content.get('before')} to {config.content.get('after')} before the failure."
+        )
+    if pipeline:
+        status = pipeline.content.get("status", "affected")
+        chain.append(f"Pipeline execution was then recorded as {status}.")
+    if freshness:
+        chain.append(
+            "The data watermark later lagged by "
+            f"{freshness.content.get('watermark_lag_minutes', 'unknown')} minutes."
+        )
+    return chain
+
+
+def generate_report(case: CaseFile, result: InvestigationResult,
+                    model: ReporterModel | None = None) -> IncidentReport:
+    """Generate a report, retry one bad citation, and fail closed if still invalid."""
+    baseline = baseline_report(case, result)
+    available = {item.id for item in case.evidence}
+    if model is None:
+        validate_report_evidence(baseline, available)
+        return baseline
+    report_input = baseline.model_dump(mode="json")
+    # Evidence objects always resolve from the case file after the model response.
+    report_input["evidence"] = []
+    payload = {
+        "report": report_input,
+        "available_evidence_ids": [str(item) for item in available],
+        "evidence": [item.model_dump(mode="json") for item in case.evidence],
+    }
+    for attempt in range(2):
+        try:
+            report = model.generate(ModelRole.REPORTER, payload, IncidentReport)
+            validate_report_evidence(report, available)
+            # Resolve report evidence from the case file; model-provided text is never canonical.
+            report.evidence = list(case.evidence)
+            report.title = baseline.title
+            report.status = baseline.status
+            report.severity = baseline.severity
+            report.affected = baseline.affected
+            report.started_at = baseline.started_at
+            report.blast_radius = baseline.blast_radius
+            report.severity_reason = baseline.severity_reason
+            report.root_cause = result.root_cause
+            report.diagnosis = result.diagnosis
+            report.confidence = result.confidence
+            report.confirmed_root_cause = baseline.confirmed_root_cause
+            report.supporting_evidence_ids = list(result.supporting_evidence_ids)
+            report.contradicting_evidence_ids = list(result.contradicting_evidence_ids)
+            report.observed_fact_ids = list(baseline.observed_fact_ids)
+            report.hypotheses = list(result.hypotheses)
+            report.causal_chain = list(baseline.causal_chain)
+            report.what_happened = baseline.what_happened
+            report.inference = baseline.inference
+            report.rejected_alternatives = list(baseline.rejected_alternatives)
+            report.missing_evidence = list(baseline.missing_evidence)
+            report.human_next_steps = list(baseline.human_next_steps)
+            report.investigation_steps = list(baseline.investigation_steps)
+            return report
+        except (EvidenceReferenceError, ValueError, ModelProviderError):
+            if attempt == 0:
+                payload["validation_error"] = (
+                    "Prior response cited unavailable evidence; cite only supplied IDs."
+                )
+    # Strip unsupported citations and fail closed after repeated invalid output.
+    fallback = baseline.model_copy(update={
+        "status": IncidentStatus.UNDETERMINED,
+        "diagnosis": "Undetermined: generated report failed evidence-reference validation.",
+        "root_cause": None,
+        "causal_chain": [],
+        "confirmed_root_cause": False,
+        "confidence": 0.0,
+        "supporting_evidence_ids": [],
+        "contradicting_evidence_ids": [],
+        "hypotheses": [],
+        "rejected_alternatives": [],
+        "inference": "Cause remains undetermined because report evidence validation failed.",
+        "missing_evidence": baseline.missing_evidence + ["A valid evidence-linked report."],
+    })
+    validate_report_evidence(fallback, available)
+    return fallback
