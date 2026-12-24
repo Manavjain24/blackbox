@@ -1,0 +1,15 @@
+# Python bytecode and tooling caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Local environments and secrets
+.venv/
+.env
+.env.*.local
+
+# Generated incident runtime data
+agent/cases/
+agent/reports/*.json
+agent/reports/*.html
