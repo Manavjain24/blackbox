@@ -34,6 +34,7 @@ class IncidentStatus(StrEnum):
 
 
 class EvidenceCategory(StrEnum):
+    DETECTOR_SIGNAL = "detector_signal"
     PIPELINE_HISTORY = "pipeline_history"
     LOGS = "logs"
     DATA_FRESHNESS = "data_freshness"
@@ -71,6 +72,9 @@ class DetectorSignal(Contract):
     summary: str = Field(min_length=1, max_length=2000)
     dimensions: dict[str, str] = Field(default_factory=dict)
     incident_key: str | None = Field(default=None, max_length=250)
+    platform_since: datetime | None = None
+    platform_facts: list[str] = Field(default_factory=list)
+    platform_tables: list[str] = Field(default_factory=list)
 
 
 class Incident(Contract):

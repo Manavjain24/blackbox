@@ -58,6 +58,7 @@ def _system_prompt(role: ModelRole) -> str:
 
 
 _EVIDENCE_FIELD_ALLOWLIST = {
+    EvidenceCategory.DETECTOR_SIGNAL: {"detected_at", "since", "tables"},
     EvidenceCategory.PIPELINE_HISTORY: {
         "job", "service", "status", "run_id", "started_at", "finished_at", "failed_at",
         "error_code", "attempts", "duration_seconds",
@@ -119,7 +120,8 @@ def _safe_structured_value(key: str, value: Any) -> Any:
     if _SECRET_FIELD.search(key):
         return None
     timestamp_fields = {
-        "started_at", "finished_at", "failed_at", "changed_at", "observed_at", "occurred_at"
+        "started_at", "finished_at", "failed_at", "changed_at", "observed_at", "occurred_at",
+        "detected_at", "since",
     }
     if key in timestamp_fields:
         return _safe_timestamp(value)
@@ -132,7 +134,7 @@ def _safe_structured_value(key: str, value: Any) -> Any:
         return None
     if key == "permission_change":
         return value if isinstance(value, bool) else None
-    if key == "upstream":
+    if key in {"upstream", "tables"}:
         if not isinstance(value, list):
             return None
         return [safe for item in value if (safe := _safe_identifier(item)) is not None][:20]

@@ -29,8 +29,8 @@ def baseline_report(case: CaseFile, result: InvestigationResult) -> IncidentRepo
                 if item.status == HypothesisStatus.REFUTED]
     missing = (
         [
-            "Worker-level log confirmation was not collected in the bounded investigation.",
-            "A successful recovery run and watermark catch-up after the configuration change.",
+            "A successful recovery run confirming the affected job recovered.",
+            "A current downstream watermark confirming data freshness recovered.",
         ]
         if confirmed
         else ["Causal evidence linking the observed symptoms to a specific change or dependency."]
@@ -42,8 +42,11 @@ def baseline_report(case: CaseFile, result: InvestigationResult) -> IncidentRepo
         title=case.incident.title,
         what_happened=case.incident.summary or result.diagnosis,
         affected=case.incident.service,
-        started_at=min((signal.observed_at for signal in case.incident.signals), default=None),
-        causal_chain=_causal_chain(case) if confirmed else [],
+        started_at=min(
+            (signal.platform_since or signal.observed_at for signal in case.incident.signals),
+            default=None,
+        ),
+        causal_chain=_causal_chain(case, set(result.supporting_evidence_ids)) if confirmed else [],
         root_cause=result.root_cause,
         diagnosis=result.diagnosis,
         confidence=result.confidence,
@@ -60,8 +63,8 @@ def baseline_report(case: CaseFile, result: InvestigationResult) -> IncidentRepo
         rejected_alternatives=rejected,
         missing_evidence=missing,
         human_next_steps=(
-            ["Review the timeout change record and confirm the intended service timeout.",
-             "Verify recovery with a successful pipeline run and a current data watermark."]
+            ["Review the cited change and confirm its intended state.",
+             "Verify recovery with a successful affected job and current downstream data."]
             if confirmed else
             ["Inspect upstream job and service logs around the first stale watermark.",
              "Check configuration and permission audit records for the affected time window."]
@@ -70,28 +73,34 @@ def baseline_report(case: CaseFile, result: InvestigationResult) -> IncidentRepo
     )
 
 
-def _causal_chain(case: CaseFile) -> list[str]:
-    config = next((item for item in case.evidence
-                   if item.category.value == "configuration"
-                   and item.content.get("changed_before_failure")), None)
-    pipeline = next((item for item in case.evidence
-                     if item.category.value == "pipeline_history"), None)
-    freshness = next((item for item in case.evidence
-                      if item.category.value == "data_freshness"), None)
+def _causal_chain(case: CaseFile, supporting_ids: set) -> list[str]:
+    evidence = [item for item in case.evidence if item.id in supporting_ids]
+    configs = [item for item in evidence if item.category.value == "configuration"]
+    pipelines = [item for item in evidence if item.category.value == "pipeline_history"]
+    freshness = [item for item in evidence if item.category.value == "data_freshness"]
     chain = []
-    if config:
+    if configs:
+        config = configs[0]
+        setting = config.content.get("setting", "A setting")
         chain.append(
-            f"{config.content.get('setting', 'A setting')} changed from "
-            f"{config.content.get('before')} to {config.content.get('after')} before the failure."
+            f"{setting} changed from {config.content.get('before')} "
+            f"to {config.content.get('after')} before the related execution."
         )
-    if pipeline:
-        status = pipeline.content.get("status", "affected")
-        chain.append(f"Pipeline execution was then recorded as {status}.")
+    if len(pipelines) > 1:
+        upstream, downstream = pipelines[0], pipelines[1]
+        chain.append(
+            f"The {upstream.content.get('job', 'upstream')} execution failed before the "
+            f"dependent {downstream.content.get('job', 'downstream')} execution."
+        )
+    elif pipelines:
+        pipeline = pipelines[0]
+        chain.append(
+            f"The {pipeline.content.get('job', 'affected')} execution was recorded as "
+            f"{pipeline.content.get('status', 'failed')}."
+        )
     if freshness:
-        chain.append(
-            "The data watermark later lagged by "
-            f"{freshness.content.get('watermark_lag_minutes', 'unknown')} minutes."
-        )
+        lag = freshness[0].content.get("watermark_lag_minutes", "unknown")
+        chain.append(f"The related output watermark was {lag} minutes behind its interval.")
     return chain
 
 

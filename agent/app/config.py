@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Settings:
-    database_url: str = "postgresql+psycopg://localhost/shaastra_incidents"
+    evidence_database_url: str = ""
     local_model_url: str = "http://localhost:11434"
     local_model_name: str = "qwen2.5:7b"
     model_timeout_seconds: float = 20.0
@@ -25,7 +25,7 @@ def _boolean(name: str, default: bool = False) -> bool:
 def load_settings() -> Settings:
     """Read deployment settings without loading dotenv files or secrets from disk."""
     return Settings(
-        database_url=os.getenv("DATABASE_URL", Settings.database_url),
+        evidence_database_url=os.getenv("EVIDENCE_DATABASE_URL", ""),
         local_model_url=os.getenv("LOCAL_MODEL_URL", Settings.local_model_url),
         local_model_name=os.getenv("LOCAL_MODEL_NAME", Settings.local_model_name),
         model_timeout_seconds=float(os.getenv("MODEL_TIMEOUT_SECONDS", "20")),

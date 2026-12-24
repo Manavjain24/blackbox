@@ -100,6 +100,10 @@ def test_toolbox_allowlist_argument_validation_and_masking() -> None:
         ToolRequest.model_validate({"category": EvidenceCategory.LOGS, "limit": 51})
     with pytest.raises(ValidationError):
         ToolRequest.model_validate({"category": EvidenceCategory.LOGS, "sql": "SELECT 1"})
+    with pytest.raises(ValueError, match="not allowlisted"):
+        EvidenceToolbox(MockEvidenceProvider()).collect(
+            ToolRequest(category=EvidenceCategory.DETECTOR_SIGNAL), make_case().incident
+        )
     assert _mask_value("s3cr3t", "api_key") == "[REDACTED]"
     assert _mask_value("contact admin@example.com") == "contact [REDACTED_EMAIL]"
 
@@ -259,6 +263,11 @@ def test_scenario_a_confirms_config_root_cause_and_renders_report(tmp_path: Path
     report = orchestrator.run()[0]
     assert report.status == IncidentStatus.DIAGNOSED
     assert report.confirmed_root_cause
+    signal_evidence = next(
+        item for item in report.evidence if item.category == EvidenceCategory.DETECTOR_SIGNAL
+    )
+    assert signal_evidence.id == report.evidence[0].id
+    assert signal_evidence.content["incident_key"] == "scenario-a"
     assert "timeout" in (report.root_cause or "")
     assert len(report.supporting_evidence_ids) >= 2
     assert set(report.supporting_evidence_ids) <= {item.id for item in report.evidence}
@@ -612,3 +621,223 @@ def test_contradictory_permission_evidence_prevents_confirmation() -> None:
     assessment = EvidenceRelevanceValidator().assess(hypothesis, evidence)
     assert assessment.conflicting
     assert not assessment.causal_chain_valid
+
+
+class _FakeRows:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def mappings(self):
+        return self
+
+    def fetchmany(self, limit):
+        return self.rows[:limit]
+
+
+class _FakeTransaction:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+
+class _FakeConnection:
+    def __init__(self, rows):
+        self.rows = rows
+        self.statements = []
+        self.params = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def begin(self):
+        return _FakeTransaction()
+
+    def exec_driver_sql(self, statement):
+        self.statements.append(statement)
+
+    def execute(self, statement, params):
+        self.statements.append(str(statement))
+        self.params.append(params)
+        if "set_config" in str(statement):
+            return _FakeRows([])
+        return _FakeRows(self.rows)
+
+
+class _FakeEngine:
+    def __init__(self, rows=(), error=None):
+        self.connection = _FakeConnection(list(rows))
+        self.error = error
+
+    def connect(self):
+        if self.error:
+            raise self.error
+        return self.connection
+
+
+def test_platform_postgres_provider_collects_masked_stable_evidence() -> None:
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    incident = make_case().incident
+    engine = _FakeEngine([{
+        "record_id": 17, "job": "ingest_scans", "service": "ingest_scans",
+        "status": "failed", "started_at": "2026-12-24T08:00:00Z",
+        "finished_at": "2026-12-24T08:00:01Z",
+        "failure_reason": "password=hunter2 phone +1 901 555 0123",
+        "duration_seconds": 1, "source_table": "ops.job_runs",
+    }])
+    provider = PostgresEvidenceProvider(engine)
+    evidence = provider.collect(EvidenceCategory.PIPELINE_HISTORY, incident, 5, 2.0)
+    repeated = provider.collect(EvidenceCategory.PIPELINE_HISTORY, incident, 5, 2.0)
+    assert len(evidence) == 1
+    assert evidence[0].id == repeated[0].id
+    assert evidence[0].source == "ops.job_runs"
+    assert evidence[0].content["record_id"] == 17
+    assert "hunter2" not in str(evidence[0].content)
+    assert "+1 901 555 0123" not in str(evidence[0].content)
+    assert "SET TRANSACTION READ ONLY" in engine.connection.statements
+    assert engine.connection.params[-1]["limit"] == 5
+    assert "ops.job_runs" in engine.connection.statements[-1]
+
+
+def test_platform_postgres_provider_handles_empty_results() -> None:
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    provider = PostgresEvidenceProvider(_FakeEngine())
+    assert provider.collect(EvidenceCategory.LOGS, make_case().incident, 5, 1.0) == []
+
+
+def test_platform_postgres_provider_hides_connection_failure_details() -> None:
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    provider = PostgresEvidenceProvider(_FakeEngine(error=RuntimeError(
+        "connect failed: postgresql://agent_ro:private-password@db/logistics"
+    )))
+    with pytest.raises(RuntimeError, match="PostgreSQL evidence query failed") as error:
+        provider.collect(EvidenceCategory.LOGS, make_case().incident, 5, 1.0)
+    assert "private-password" not in str(error.value)
+    assert "agent_ro@" not in str(error.value)
+
+
+def test_database_evidence_ids_resolve_in_case_validation() -> None:
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    evidence_row = {
+        "record_id": 23, "job": "ingest_scans", "service": "ingest_scans",
+        "status": "failed", "started_at": "2026-12-24T08:00:00Z",
+        "finished_at": "2026-12-24T08:00:01Z", "failure_reason": "bad source field",
+        "source_table": "ops.job_runs",
+    }
+    evidence = PostgresEvidenceProvider(_FakeEngine([evidence_row])).collect(
+        EvidenceCategory.PIPELINE_HISTORY, make_case().incident, 5, 2.0
+    )
+    hypothesis = Hypothesis(
+        statement="The ingest_scans pipeline failed due to a bad source field.",
+        supporting_evidence_ids=[evidence[0].id],
+    )
+    assessment = EvidenceRelevanceValidator().assess(hypothesis, evidence)
+    assert assessment.supporting_ids == [evidence[0].id]
+
+
+def test_platform_signal_file_contract_maps_to_agent_signal(tmp_path: Path) -> None:
+    import json
+
+    from app.detector_client import PlatformSignalFileDetectorClient
+
+    (tmp_path / "INC-1.json").write_text(json.dumps({
+        "incident_id": "INC-1", "detected_at": "2026-12-24T11:02:33+00:00",
+        "since": "2026-12-24T11:02:03+00:00",
+        "text": "password=demo-secret-123", "facts": ["a@example.com seen"],
+        "tables": ["ops.job_runs", "ops.logs"],
+    }), encoding="utf-8")
+    signals = PlatformSignalFileDetectorClient(tmp_path).get_signals()
+    assert len(signals) == 1
+    signal = signals[0]
+    assert signal.incident_key == "INC-1"
+    assert signal.platform_tables == ["ops.job_runs", "ops.logs"]
+    assert signal.platform_since.isoformat() == "2026-12-24T11:02:03+00:00"
+    assert "demo-secret-123" not in signal.summary
+    assert "a@example.com" not in signal.platform_facts[0]
+
+
+def test_platform_lineage_can_validate_an_upstream_job_relationship() -> None:
+    evidence = [
+        Evidence(
+            category=EvidenceCategory.PIPELINE_HISTORY, source="ops.job_runs",
+            summary="ingest failed",
+            content={"job": "ingest_scans", "service": "ingest_scans", "status": "failed",
+                     "failure_reason": "source unavailable",
+                     "finished_at": "2026-12-24T08:00:00Z"},
+        ),
+        Evidence(
+            category=EvidenceCategory.PIPELINE_HISTORY, source="ops.job_runs",
+            summary="ETA failed",
+            content={"job": "build_eta", "service": "build_eta", "status": "failed",
+                     "failure_reason": "input table unavailable",
+                     "started_at": "2026-12-24T08:10:00Z"},
+        ),
+        Evidence(
+            category=EvidenceCategory.LINEAGE, source="ops.lineage", summary="job lineage",
+            content={"component": "job:build_eta", "reads_from": "logistics.package_scans"},
+        ),
+        Evidence(
+            category=EvidenceCategory.LINEAGE, source="ops.lineage", summary="job lineage",
+            content={"component": "logistics.package_scans", "reads_from": "job:ingest_scans"},
+        ),
+    ]
+    hypothesis = _hypothesis_for(
+        "The ingest_scans outage caused the build_eta pipeline failure.", evidence
+    )
+    assessment = EvidenceRelevanceValidator().assess(hypothesis, evidence)
+    assert assessment.causal_chain_valid
+    assert assessment.strategy == "upstream_failure_to_downstream_pipeline_failure"
+
+
+def test_hosted_payload_keeps_platform_signal_structure_but_not_signal_text() -> None:
+    payload = hosted_safe_payload({
+        "evidence": [{
+            "id": str(uuid4()),
+            "category": "detector_signal",
+            "summary": "password=do-not-send",
+            "content": {
+                "incident_key": "INC-1",
+                "detected_at": "2026-12-24T11:02:33Z",
+                "since": "2026-12-24T11:02:03Z",
+                "facts": ["private free text"],
+                "tables": ["ops.job_runs"],
+            },
+        }],
+    })
+    serialized = str(payload)
+    assert "do-not-send" not in serialized
+    assert "private free text" not in serialized
+    assert payload["evidence"][0]["structured"]["tables"] == ["ops.job_runs"]
+
+
+def test_platform_configuration_change_values_are_typed_and_secret_values_masked() -> None:
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    provider = PostgresEvidenceProvider(_FakeEngine([
+        {"record_id": "change-1", "setting": "ingest.batch_size",
+         "before": "500", "after": "5", "job": "ingest_scans",
+         "changed_at": "2026-12-24T08:00:00Z", "source_table": "ops.changes"},
+    ]))
+    item = provider.collect(EvidenceCategory.CONFIGURATION, make_case().incident, 5, 1.0)[0]
+    assert item.content["before"] == 500
+    assert item.content["after"] == 5
+    assert item.content["service"] == "ingest_scans"
+    secret_provider = PostgresEvidenceProvider(_FakeEngine([
+        {"record_id": "change-2", "setting": "api_key",
+         "before": "old-secret", "after": "new-secret",
+         "source_table": "ops.changes"},
+    ]))
+    secret = secret_provider.collect(
+        EvidenceCategory.CONFIGURATION, make_case().incident, 5, 1.0
+    )[0]
+    assert secret.content["before"] == "[REDACTED]"
+    assert secret.content["after"] == "[REDACTED]"
+    assert "old-secret" not in secret.summary

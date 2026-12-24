@@ -22,7 +22,8 @@ class ToolExecutionError(RuntimeError):
 
 
 class EvidenceToolbox:
-    allowed = frozenset(EvidenceCategory)
+    allowed = frozenset(category for category in EvidenceCategory
+                        if category != EvidenceCategory.DETECTOR_SIGNAL)
 
     def __init__(self, provider: EvidenceProvider, max_results: int = 50,
                  timeout_seconds: float = 3.0) -> None:

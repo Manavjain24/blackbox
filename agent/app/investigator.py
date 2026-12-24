@@ -73,7 +73,8 @@ class Investigator:
                 if state.tool_calls >= self.max_tool_calls:
                     break
                 remaining = [category for category in EvidenceCategory
-                             if category not in state.completed_checks]
+                             if category in self.toolbox.allowed
+                             and category not in state.completed_checks]
                 if not remaining:
                     break
                 selection = self.model.generate(ModelRole.CHECK_SELECTOR,

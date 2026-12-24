@@ -82,9 +82,12 @@ class EvidenceRelevanceValidator:
                         and c.get("before") is not None and c.get("after") is not None
                         and cls._time(c, "changed_at", "change_time", "timestamp"))
         if item.category == EvidenceCategory.PIPELINE_HISTORY:
+            status = str(c.get("status", "")).lower()
+            has_detail = bool(cls._first(
+                c, "failure_reason", "failure_detail", "error_code", "error"
+            ))
             return bool(c.get("status") and cls._failure_time(c)
-                        and cls._first(c, "failure_reason", "failure_detail", "error_code", "error")
-                        )
+                        and (has_detail or status in cls.SUCCESS))
         if item.category == EvidenceCategory.DATA_FRESHNESS:
             return bool(cls._number(c.get("watermark_lag_minutes")) is not None
                         and cls._number(c.get("expected_interval_minutes")) is not None
@@ -122,6 +125,7 @@ class EvidenceRelevanceValidator:
     @classmethod
     def _upstream_chain(cls, claim: str, items: list[Evidence]) -> bool:
         runs = [x for x in items if x.category == EvidenceCategory.PIPELINE_HISTORY]
+        lineages = [x for x in items if x.category == EvidenceCategory.LINEAGE]
         for upstream in runs:
             u = upstream.content
             u_service = cls._first(u, "service", "service_id")
@@ -134,15 +138,48 @@ class EvidenceRelevanceValidator:
                 relation = cls._first(d, "upstream_service", "depends_on_service", "source_service")
                 d_service = cls._first(d, "service", "service_id")
                 detail = cls._first(d, "failure_reason", "failure_detail", "error_code", "error")
+                relation_valid = relation == u_service or cls._lineage_connects(
+                    lineages, d_service, u_service
+                )
                 if (downstream.id != upstream.id and d_time and cls._failed(d)
-                        and u_time < d_time and relation == u_service and d_service != u_service
-                        and detail
-                        and cls._same_target(upstream.content, d, allow_service_difference=True)
-                        and cls._identifies(claim, u_service)
+                        and u_time < d_time and relation_valid and d_service != u_service
+                        and detail and cls._identifies(claim, u_service)
                         and cls._identifies(claim, d_service)):
                     return True
         return False
 
+
+    @classmethod
+    def _lineage_connects(cls, lineages: list[Evidence], downstream: str | None,
+                          upstream: str | None) -> bool:
+        if not downstream or not upstream:
+            return False
+        graph: dict[str, set[str]] = {}
+        for item in lineages:
+            component = cls._first(item.content, "component")
+            reads_from = cls._first(item.content, "reads_from")
+            if component and reads_from:
+                graph.setdefault(cls._lineage_node(component), set()).add(
+                    cls._lineage_node(reads_from)
+                )
+        target = cls._lineage_node(upstream)
+        pending = [cls._lineage_node(downstream)]
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if node == target:
+                return True
+            if node in seen:
+                continue
+            seen.add(node)
+            pending.extend(graph.get(node, set()) - seen)
+        return False
+
+    @staticmethod
+    def _lineage_node(value: str) -> str:
+        if value.startswith("job:"):
+            return value.removeprefix("job:")
+        return value
 
     @classmethod
     def _change_matches_claim(cls, claim: str, before: object, after: object) -> bool:
@@ -214,8 +251,12 @@ class EvidenceRelevanceValidator:
                 status = str(r.get("status", "")).lower()
                 # Freshness can be explained by a failed execution, or a successful but
                 # stale upstream execution whose completion is older than observed lag.
-                if (run_time and run_target == target and run_time <= observed
-                        and status in cls.FAILURE | cls.SUCCESS and cls._identifies(claim, target)):
+                execution_age = (
+                    (observed - run_time).total_seconds() / 60.0 if run_time else -1.0
+                )
+                if (run_time and run_target == target and execution_age >= expected
+                        and status in cls.FAILURE | cls.SUCCESS
+                        and cls._identifies(claim, target)):
                     return True
         return False
 
