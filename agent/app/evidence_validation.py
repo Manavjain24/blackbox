@@ -48,6 +48,7 @@ class EvidenceRelevanceValidator:
         cited = [by_id[item_id] for item_id in refs]
         statement = hypothesis.statement.lower()
         strategies = (
+            ("configuration_change_to_metric_regression", self._configuration_metric_chain),
             ("permission_change_to_access_denied_failure", self._permission_chain),
             ("configuration_change_to_pipeline_failure", self._configuration_chain),
             ("upstream_failure_to_downstream_pipeline_failure", self._upstream_chain),
@@ -92,6 +93,55 @@ class EvidenceRelevanceValidator:
             return bool(cls._number(c.get("watermark_lag_minutes")) is not None
                         and cls._number(c.get("expected_interval_minutes")) is not None
                         and cls._time(c, "observed_at", "checked_at", "timestamp"))
+        if item.category == EvidenceCategory.METRICS:
+            return bool(cls._first(c, "hub", "service", "job")
+                        and cls._time(c, "observed_at", "measured_at", "timestamp")
+                        and any(cls._number(c.get(key)) is not None for key in (
+                            "scans_last_minute", "late_percent"))
+                        and any(cls._number(c.get(key)) is not None for key in (
+                            "baseline_scans_last_minute", "baseline_late_percent")))
+        if item.category == EvidenceCategory.LINEAGE:
+            return bool(cls._first(c, "component") and cls._first(c, "reads_from"))
+        return False
+
+    @classmethod
+    def _configuration_metric_chain(cls, claim: str, items: list[Evidence]) -> bool:
+        changes = [item for item in items if item.category == EvidenceCategory.CONFIGURATION]
+        measurements = [item for item in items if item.category == EvidenceCategory.METRICS]
+        lineages = [item for item in items if item.category == EvidenceCategory.LINEAGE]
+        for change in changes:
+            c = change.content
+            setting = cls._first(c, "setting", "parameter", "config_key")
+            changed = cls._time(c, "changed_at", "change_time", "timestamp")
+            before, after = cls._number(c.get("before")), cls._number(c.get("after"))
+            config_job = cls._first(c, "job", "service")
+            if (not setting or not changed or before is None or after is None
+                    or after >= before or not cls._setting_identified(claim, setting)):
+                continue
+            for measurement in measurements:
+                m = measurement.content
+                observed = cls._time(m, "observed_at", "measured_at", "timestamp")
+                metric_job = cls._first(m, "job", "service")
+                if not observed or changed >= observed or not metric_job or not config_job:
+                    continue
+                if not cls._lineage_connects(lineages, metric_job, config_job):
+                    continue
+                scan_now = cls._number(m.get("scans_last_minute"))
+                scan_base = cls._number(m.get("baseline_scans_last_minute"))
+                late_now = cls._number(m.get("late_percent"))
+                late_base = cls._number(m.get("baseline_late_percent"))
+                scan_regressed = (
+                    scan_now is not None and scan_base is not None and scan_base > 0
+                    and scan_now <= scan_base * 0.8
+                    and any(word in claim for word in ("scan", "throughput", "volume"))
+                )
+                lateness_regressed = (
+                    late_now is not None and late_base is not None
+                    and late_now >= late_base + 10
+                    and any(word in claim for word in ("late", "lateness", "delay"))
+                )
+                if scan_regressed or lateness_regressed:
+                    return True
         return False
 
     @classmethod
@@ -291,6 +341,29 @@ class EvidenceRelevanceValidator:
                     if (other.id != item.id and other.category == item.category
                             and (same_setting or same_permission)
                             and c.get("after") != other.content.get("after")):
+                        found.append(other)
+            if item.category == EvidenceCategory.METRICS:
+                hub = item.content.get("hub")
+                for other in all_items:
+                    if other.id == item.id or other.category != EvidenceCategory.METRICS:
+                        continue
+                    oc = other.content
+                    if oc.get("hub") != hub:
+                        continue
+                    scan_a = cls._number(item.content.get("scans_last_minute"))
+                    scan_b = cls._number(item.content.get("baseline_scans_last_minute"))
+                    scan_c = cls._number(oc.get("scans_last_minute"))
+                    scan_d = cls._number(oc.get("baseline_scans_last_minute"))
+                    late_a = cls._number(item.content.get("late_percent"))
+                    late_b = cls._number(item.content.get("baseline_late_percent"))
+                    late_c = cls._number(oc.get("late_percent"))
+                    late_d = cls._number(oc.get("baseline_late_percent"))
+                    if ((scan_a is not None and scan_b is not None and scan_c is not None
+                         and scan_d is not None and scan_a <= scan_b * 0.8
+                         and scan_c > scan_d * 0.8)
+                            or (late_a is not None and late_b is not None and late_c is not None
+                                and late_d is not None and late_a >= late_b + 10
+                                and late_c < late_d + 10)):
                         found.append(other)
         return found
 

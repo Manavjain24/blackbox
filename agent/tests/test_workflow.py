@@ -27,6 +27,7 @@ from app.models.gateway import (
     ModelGateway,
     ModelProviderError,
     ModelRole,
+    OllamaProvider,
     hosted_safe_payload,
 )
 from app.models.mock import DeterministicMockModel
@@ -310,6 +311,49 @@ def test_gateway_failure_is_reported_without_unconfigured_fallback() -> None:
 
     with pytest.raises(ModelProviderError, match="fallback is disabled"):
         gateway.generate(ModelRole.REPORTER, {}, Response)
+
+
+def test_ollama_receives_response_model_json_schema(monkeypatch) -> None:
+    from pydantic import BaseModel
+
+    class Response(BaseModel):
+        status: str
+
+    received = {}
+
+    class HttpResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"content": '{"status":"ok"}'}}
+
+    def fake_post(endpoint, *, json, timeout):
+        received.update(json)
+        return HttpResponse()
+
+    monkeypatch.setattr("app.models.gateway.httpx.post", fake_post)
+    gateway = ModelGateway(OllamaProvider("http://localhost:11434", "qwen2.5:7b"))
+    assert gateway.generate(ModelRole.REPORTER, {}, Response).status == "ok"
+    assert received["format"]["properties"]["status"]["type"] == "string"
+    assert received["options"]["temperature"] == 0
+
+
+def test_repeated_local_check_selection_falls_back_to_permitted_check() -> None:
+    class RepeatingCheckModel:
+        def generate(self, role, payload, response_type):
+            if role == ModelRole.CHECK_SELECTOR:
+                return response_type.model_validate({"category": "pipeline_history"})
+            return response_type.model_validate({"hypotheses": []})
+
+    investigator = Investigator(
+        EvidenceToolbox(MockEvidenceProvider("insufficient")), RepeatingCheckModel(),
+        max_rounds=1,
+    )
+    result, _ = investigator.investigate(make_case().incident)
+    assert result.status == InvestigationStatus.UNDETERMINED
+    assert any("unavailable category" in step for step in result.steps)
+    assert result.steps[-1] == "Executed permitted evidence check: configuration."
 
 
 def test_reporter_with_invalid_ids_is_retried_once_then_failed_closed() -> None:
@@ -723,6 +767,72 @@ def test_platform_postgres_provider_hides_connection_failure_details() -> None:
     assert "agent_ro@" not in str(error.value)
 
 
+def test_platform_postgres_provider_reports_safe_sqlstate() -> None:
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    class PermissionError(RuntimeError):
+        sqlstate = "42501"
+
+    provider = PostgresEvidenceProvider(_FakeEngine(error=PermissionError(
+        "private connection details must not escape"
+    )))
+    with pytest.raises(RuntimeError, match="SQLSTATE 42501") as error:
+        provider.collect(EvidenceCategory.CONFIGURATION, make_case().incident, 5, 1.0)
+    assert "private connection details" not in str(error.value)
+    assert "driver_error=PermissionError" in str(error.value)
+
+
+def test_configuration_query_has_bounded_pre_incident_lookback() -> None:
+    from sqlalchemy import text
+    from sqlalchemy.dialects import postgresql
+
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    engine = _FakeEngine([{
+        "record_id": "change-1", "setting": "ingest.batch_size", "before": "500",
+        "after": "5", "job": "ingest_scans", "changed_at": "2026-12-24T14:37:50Z",
+        "source_table": "ops.changes",
+    }])
+    provider = PostgresEvidenceProvider(engine)
+    provider.collect(EvidenceCategory.CONFIGURATION, make_case().incident, 5, 1.0)
+    query = engine.connection.statements[-1]
+    parameters = engine.connection.params[-1]
+    assert ":since - INTERVAL '30 minutes'" in query
+    assert ":detected_at + INTERVAL '5 minutes'" in query
+    assert "detected_at" in parameters
+    compiled = text(query).compile(dialect=postgresql.dialect())
+    assert set(compiled.params) == {"since", "detected_at", "limit"}
+
+
+def test_metrics_query_returns_structured_platform_measurements() -> None:
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    provider = PostgresEvidenceProvider(_FakeEngine([{
+        "record_id": "BOM-1", "hub": "BOM", "job": "publish_metrics",
+        "service": "publish_metrics", "scans_last_minute": 20,
+        "baseline_scans_last_minute": 114, "late_percent": 5,
+        "baseline_late_percent": 8, "observed_at": "2026-12-24T14:38:37Z",
+        "source_table": "logistics.hub_metrics",
+    }]))
+    evidence = provider.collect(EvidenceCategory.METRICS, make_case().incident, 5, 1.0)
+    assert evidence[0].content["hub"] == "BOM"
+    assert evidence[0].content["scans_last_minute"] == 20
+    assert evidence[0].content["baseline_scans_last_minute"] == 114
+    assert evidence[0].source == "logistics.hub_metrics"
+
+
+def test_postgres_provider_deduplicates_repeated_lineage_evidence_ids() -> None:
+    from app.toolbox.postgres import PostgresEvidenceProvider
+
+    row = {"record_id": "same-edge", "component": "job:publish_metrics",
+           "reads_from": "job:ingest_scans", "source_table": "ops.lineage"}
+    engine = _FakeEngine([row, row])
+    provider = PostgresEvidenceProvider(engine)
+    evidence = provider.collect(EvidenceCategory.LINEAGE, make_case().incident, 5, 1.0)
+    assert len(evidence) == 1
+    assert "DISTINCT ON (component, reads_from)" in engine.connection.statements[-1]
+
+
 def test_database_evidence_ids_resolve_in_case_validation() -> None:
     from app.toolbox.postgres import PostgresEvidenceProvider
 
@@ -741,6 +851,50 @@ def test_database_evidence_ids_resolve_in_case_validation() -> None:
     )
     assessment = EvidenceRelevanceValidator().assess(hypothesis, evidence)
     assert assessment.supporting_ids == [evidence[0].id]
+
+
+def test_investigation_step_surfaces_only_safe_postgres_sqlstate() -> None:
+    from app.models.mock import DeterministicMockModel
+    from app.toolbox.toolbox import EvidenceToolbox
+
+    class FailingConfigurationProvider:
+        def collect(self, category, incident, limit, timeout_seconds):
+            del incident, limit, timeout_seconds
+            if category == EvidenceCategory.CONFIGURATION:
+                raise RuntimeError(
+                    "database detail password=secret-value (SQLSTATE 42501)"
+                )
+            return []
+
+    result, _ = Investigator(
+        EvidenceToolbox(FailingConfigurationProvider()), DeterministicMockModel(),
+        max_rounds=4, max_tool_calls=6,
+    ).investigate(make_case().incident)
+    stopped = next(step for step in result.steps if "stopped safely" in step)
+    assert "SQLSTATE 42501" in stopped
+    assert "secret-value" not in stopped
+
+
+def test_investigation_step_distinguishes_evidence_timeout() -> None:
+    import time
+
+    from app.models.mock import DeterministicMockModel
+    from app.toolbox.toolbox import EvidenceToolbox
+
+    class TimingOutConfigurationProvider:
+        def collect(self, category, incident, limit, timeout_seconds):
+            del incident, limit
+            if category == EvidenceCategory.CONFIGURATION:
+                time.sleep(timeout_seconds * 3)
+            return []
+
+    result, _ = Investigator(
+        EvidenceToolbox(TimingOutConfigurationProvider(), timeout_seconds=0.01),
+        DeterministicMockModel(),
+        max_rounds=4, max_tool_calls=6,
+    ).investigate(make_case().incident)
+    stopped = next(step for step in result.steps if "stopped safely" in step)
+    assert "configuration check timed out" in stopped
 
 
 def test_platform_signal_file_contract_maps_to_agent_signal(tmp_path: Path) -> None:
@@ -797,6 +951,120 @@ def test_platform_lineage_can_validate_an_upstream_job_relationship() -> None:
     assert assessment.strategy == "upstream_failure_to_downstream_pipeline_failure"
 
 
+def test_configuration_change_and_metric_drop_validate_throughput_cause() -> None:
+    evidence = [
+        Evidence(category=EvidenceCategory.CONFIGURATION, source="ops.changes",
+                 summary="ingest batch size reduced", content={
+                     "setting": "ingest.batch_size", "before": 500, "after": 5,
+                     "changed_at": "2026-12-24T14:37:50Z", "job": "ingest_scans",
+                 }),
+        Evidence(category=EvidenceCategory.METRICS, source="logistics.hub_metrics",
+                 summary="BOM scans dropped", content={
+                     "hub": "BOM", "job": "publish_metrics",
+                     "scans_last_minute": 20, "baseline_scans_last_minute": 114,
+                     "observed_at": "2026-12-24T14:38:37Z",
+                 }),
+        Evidence(category=EvidenceCategory.LINEAGE, source="ops.lineage",
+                 summary="dashboard metric lineage", content={
+                     "component": "job:publish_metrics", "reads_from": "logistics.package_scans",
+                 }),
+        Evidence(category=EvidenceCategory.LINEAGE, source="ops.lineage",
+                 summary="scan lineage", content={
+                     "component": "logistics.package_scans", "reads_from": "job:ingest_scans",
+                 }),
+    ]
+    hypothesis = _hypothesis_for(
+        "Reducing ingest.batch_size from 500 to 5 caused scans per minute to drop.", evidence
+    )
+    assessment = EvidenceRelevanceValidator().assess(hypothesis, evidence)
+    assert assessment.causal_chain_valid
+    assert assessment.strategy == "configuration_change_to_metric_regression"
+
+
+def test_configuration_metric_cause_requires_temporal_order_and_no_conflict() -> None:
+    evidence = [
+        Evidence(category=EvidenceCategory.CONFIGURATION, source="ops.changes",
+                 summary="ingest batch size reduced", content={
+                     "setting": "ingest.batch_size", "before": 500, "after": 5,
+                     "changed_at": "2026-12-24T14:39:00Z", "job": "ingest_scans",
+                 }),
+        Evidence(category=EvidenceCategory.METRICS, source="logistics.hub_metrics",
+                 summary="BOM scans dropped", content={
+                     "hub": "BOM", "job": "publish_metrics",
+                     "scans_last_minute": 20, "baseline_scans_last_minute": 114,
+                     "observed_at": "2026-12-24T14:38:37Z",
+                 }),
+        Evidence(category=EvidenceCategory.METRICS, source="logistics.hub_metrics",
+                 summary="BOM scans normal in another measurement", content={
+                     "hub": "BOM", "job": "publish_metrics",
+                     "scans_last_minute": 110, "baseline_scans_last_minute": 114,
+                     "observed_at": "2026-12-24T14:38:37Z",
+                 }),
+        Evidence(category=EvidenceCategory.LINEAGE, source="ops.lineage",
+                 summary="dashboard metric lineage", content={
+                     "component": "job:publish_metrics", "reads_from": "job:ingest_scans",
+                 }),
+    ]
+    hypothesis = _hypothesis_for(
+        "Reducing ingest.batch_size from 500 to 5 caused scans per minute to drop.", evidence
+    )
+    assessment = EvidenceRelevanceValidator().assess(hypothesis, evidence)
+    assert not assessment.causal_chain_valid
+    assert assessment.conflicting
+    assert "Contradictory evidence" in " ".join(assessment.reasons)
+
+
+def test_configuration_metric_cause_rejects_missing_timestamps() -> None:
+    evidence = [
+        Evidence(category=EvidenceCategory.CONFIGURATION, source="ops.changes",
+                 summary="ingest batch size reduced", content={
+                     "setting": "ingest.batch_size", "before": 500, "after": 5,
+                     "job": "ingest_scans",
+                 }),
+        Evidence(category=EvidenceCategory.METRICS, source="logistics.hub_metrics",
+                 summary="BOM scans dropped", content={
+                     "hub": "BOM", "job": "publish_metrics",
+                     "scans_last_minute": 20, "baseline_scans_last_minute": 114,
+                 }),
+        Evidence(category=EvidenceCategory.LINEAGE, source="ops.lineage",
+                 summary="dashboard metric lineage", content={
+                     "component": "job:publish_metrics", "reads_from": "job:ingest_scans",
+                 }),
+    ]
+    hypothesis = _hypothesis_for(
+        "Reducing ingest.batch_size from 500 to 5 caused scans per minute to drop.", evidence
+    )
+    assessment = EvidenceRelevanceValidator().assess(hypothesis, evidence)
+    assert not assessment.causal_chain_valid
+    assert assessment.strategy is None
+
+
+def test_deterministic_model_proposes_structured_metric_regression() -> None:
+    from app.models.gateway import ModelRole
+    from app.models.mock import DeterministicMockModel
+
+    change_id, metric_id, lineage_id = str(uuid4()), str(uuid4()), str(uuid4())
+    response = DeterministicMockModel().complete_json(ModelRole.INVESTIGATOR, {
+        "evidence": [
+            {"id": change_id, "category": "configuration", "content": {
+                "setting": "ingest.batch_size", "before": 500, "after": 5,
+            }},
+            {"id": metric_id, "category": "metrics", "content": {
+                "hub": "BOM", "scans_last_minute": 20,
+                "baseline_scans_last_minute": 114,
+            }},
+            {"id": lineage_id, "category": "lineage", "content": {
+                "component": "job:publish_metrics", "reads_from": "job:ingest_scans",
+            }},
+        ],
+    })
+    hypothesis = response["hypotheses"][0]
+    assert "ingest.batch_size" in hypothesis["statement"]
+    assert set(hypothesis["supporting_evidence_ids"]) == {
+        change_id, metric_id, lineage_id
+    }
+
+
 def test_hosted_payload_keeps_platform_signal_structure_but_not_signal_text() -> None:
     payload = hosted_safe_payload({
         "evidence": [{
@@ -816,6 +1084,30 @@ def test_hosted_payload_keeps_platform_signal_structure_but_not_signal_text() ->
     assert "do-not-send" not in serialized
     assert "private free text" not in serialized
     assert payload["evidence"][0]["structured"]["tables"] == ["ops.job_runs"]
+
+
+def test_hosted_payload_keeps_approved_metric_and_lineage_fields() -> None:
+    payload = hosted_safe_payload({
+        "evidence": [
+            {"id": str(uuid4()), "category": "metrics", "summary": "free text excluded",
+             "content": {"hub": "BOM", "job": "publish_metrics",
+                         "scans_last_minute": 20,
+                         "baseline_scans_last_minute": 114,
+                         "late_percent": 7.0, "baseline_late_percent": 8.0,
+                         "message": "private arbitrary text"}},
+            {"id": str(uuid4()), "category": "lineage", "summary": "excluded",
+             "content": {"component": "job:publish_metrics",
+                         "reads_from": "job:ingest_scans",
+                         "note": "unapproved"}},
+        ],
+    })
+    safe_evidence = payload["evidence"]
+    assert safe_evidence[0]["structured"]["scans_last_minute"] == 20
+    assert safe_evidence[0]["structured"]["baseline_scans_last_minute"] == 114
+    assert safe_evidence[1]["structured"] == {
+        "component": "job:publish_metrics", "reads_from": "job:ingest_scans"
+    }
+    assert "private arbitrary text" not in str(payload)
 
 
 def test_platform_configuration_change_values_are_typed_and_secret_values_masked() -> None:

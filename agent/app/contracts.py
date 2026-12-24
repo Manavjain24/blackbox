@@ -41,6 +41,7 @@ class EvidenceCategory(StrEnum):
     CONFIGURATION = "configuration"
     LINEAGE = "lineage"
     HISTORICAL_INCIDENTS = "historical_incidents"
+    METRICS = "metrics"
 
 
 class HypothesisStatus(StrEnum):

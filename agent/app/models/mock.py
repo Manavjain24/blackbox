@@ -31,6 +31,50 @@ class DeterministicMockModel:
     @staticmethod
     def _investigate(payload: dict[str, Any]) -> dict[str, Any]:
         evidence = payload.get("evidence", [])
+        configuration_items = [
+            item for item in evidence
+            if isinstance(item, dict) and item.get("category") == "configuration"
+        ]
+        metric_items = [
+            item for item in evidence
+            if isinstance(item, dict) and item.get("category") == "metrics"
+        ]
+        lineage_items = [
+            item for item in evidence
+            if isinstance(item, dict) and item.get("category") == "lineage"
+        ]
+        for change in configuration_items:
+            content = change.get("content", {})
+            before, after = content.get("before"), content.get("after")
+            setting = content.get("setting")
+            if (not isinstance(before, (int, float)) or isinstance(before, bool)
+                    or not isinstance(after, (int, float)) or isinstance(after, bool)
+                    or after >= before or not isinstance(setting, str)):
+                continue
+            for metric in metric_items:
+                observed = metric.get("content", {})
+                current = observed.get("scans_last_minute")
+                baseline = observed.get("baseline_scans_last_minute")
+                hub = observed.get("hub", "the affected hub")
+                if (isinstance(current, (int, float)) and not isinstance(current, bool)
+                        and isinstance(baseline, (int, float)) and not isinstance(baseline, bool)
+                        and baseline > 0 and current <= baseline * 0.8):
+                    supporting = [change.get("id"), metric.get("id")]
+                    supporting.extend(item.get("id") for item in lineage_items)
+                    return {"hypotheses": [{
+                        "statement": (
+                            f"Reducing {setting} from {before} to {after} caused "
+                            f"scans per minute at {hub} to drop."
+                        ),
+                        "rationale": (
+                            f"The structured audit records {setting} decreasing from {before} "
+                            f"to {after}; measured scans were {current} against a baseline of "
+                            f"{baseline}. The validator will check timing and lineage."
+                        ),
+                        "confidence": 0.91,
+                        "supporting_evidence_ids": [item for item in supporting if item],
+                        "contradicting_evidence_ids": [],
+                    }]}
         rows = {item.get("category"): item for item in evidence if isinstance(item, dict)}
         config = rows.get(EvidenceCategory.CONFIGURATION.value)
         pipeline = rows.get(EvidenceCategory.PIPELINE_HISTORY.value)
@@ -67,7 +111,8 @@ class DeterministicMockModel:
         evidence = payload.get("evidence", [])
         completed = {item.get("category") for item in evidence if isinstance(item, dict)}
         candidates = (
-            "configuration", "logs", "pipeline_history", "lineage", "historical_incidents"
+            "configuration", "metrics", "logs", "pipeline_history", "lineage",
+            "historical_incidents"
         )
         for candidate in candidates:
             if candidate in available and candidate not in completed:

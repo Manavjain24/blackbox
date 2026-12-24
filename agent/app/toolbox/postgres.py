@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ _PHONE_PATTERN = (
     r"(?<![\w.-])(?:\+\d[\d ()-]{8,}\d|\(?\d{3}\)?[ -]\d{3}[ -]\d{4}|\d{10})"
     r"(?![\w.-])"
 )
+LOGGER = logging.getLogger(__name__)
 
 PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
     EvidenceCategory.PIPELINE_HISTORY: """
@@ -42,7 +44,8 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
         WITH changes AS (
             SELECT ts, actor, what
             FROM ops.changes
-            WHERE ts >= :since
+            WHERE ts >= :since - INTERVAL '30 minutes'
+              AND ts <= :detected_at + INTERVAL '5 minutes'
               AND (what ~ '^config .+ changed from .* to .*$'
                    OR what ~* ('^(GRANT SELECT ON logistics[.][A-Za-z_]+ TO|'
                                || 'REVOKE SELECT ON logistics[.][A-Za-z_]+ FROM) pipeline$'))
@@ -52,7 +55,7 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
                CASE WHEN what ~ '^config '
                     THEN (regexp_match(what, '^config (.+) changed from (.*) to (.*)$'))[1]
                     ELSE 'permission:' || (regexp_match(
-                        what, '(?:GRANT|REVOKE) SELECT ON (logistics[.][A-Za-z_]+)'))[1]
+                        what, '(GRANT|REVOKE) SELECT ON (logistics[.][A-Za-z_]+)'))[2]
                END AS setting,
                CASE WHEN what ~ '^config '
                     THEN (regexp_match(what, '^config (.+) changed from (.*) to (.*)$'))[2]
@@ -69,7 +72,7 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
                         WHEN 'eta' THEN 'build_eta'
                         ELSE NULL END
                     ELSE CASE (regexp_match(
-                        what, '(?:GRANT|REVOKE) SELECT ON logistics[.]([A-Za-z_]+)'))[1]
+                        what, '(GRANT|REVOKE) SELECT ON logistics[.]([A-Za-z_]+)'))[2]
                         WHEN 'package_scans' THEN 'ingest_scans'
                         WHEN 'shipment_eta' THEN 'build_eta'
                         WHEN 'hub_metrics' THEN 'publish_metrics'
@@ -78,7 +81,7 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
                CASE WHEN what ~ '^config ' THEN false ELSE true END AS permission_change,
                CASE WHEN what ~ '^config ' THEN NULL
                     ELSE CASE (regexp_match(
-                        what, '(?:GRANT|REVOKE) SELECT ON logistics[.]([A-Za-z_]+)'))[1]
+                        what, '(GRANT|REVOKE) SELECT ON logistics[.]([A-Za-z_]+)'))[2]
                         WHEN 'package_scans' THEN 'ingest_scans'
                         WHEN 'shipment_eta' THEN 'build_eta'
                         WHEN 'hub_metrics' THEN 'publish_metrics'
@@ -86,11 +89,38 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
                END AS resource,
                CASE WHEN what ~ '^config ' THEN NULL
                     ELSE (regexp_match(
-                        what, '(?:GRANT|REVOKE) SELECT ON (logistics[.][A-Za-z_]+)'))[1]
+                        what, '(GRANT|REVOKE) SELECT ON (logistics[.][A-Za-z_]+)'))[2]
                END AS resource_table,
                'ops.changes' AS source_table
         FROM changes
         ORDER BY ts DESC
+        LIMIT :limit
+    """,
+    EvidenceCategory.METRICS: """
+        WITH baseline AS (
+            SELECT hub,
+                   avg(scans_last_minute)::numeric AS baseline_scans_last_minute,
+                   avg(late_percent)::numeric AS baseline_late_percent
+            FROM logistics.hub_metrics
+            WHERE ts >= :since - INTERVAL '30 minutes' AND ts < :since
+            GROUP BY hub
+        ), observed AS (
+            SELECT DISTINCT ON (m.hub)
+                   m.ts, m.hub, m.scans_last_minute, m.late_percent,
+                   b.baseline_scans_last_minute, b.baseline_late_percent
+            FROM logistics.hub_metrics AS m
+            JOIN baseline AS b USING (hub)
+            WHERE m.ts >= :since AND m.ts <= :detected_at + INTERVAL '5 minutes'
+            ORDER BY m.hub,
+                     abs(EXTRACT(EPOCH FROM (m.ts - :detected_at))), m.ts DESC
+        )
+        SELECT md5(hub || ':' || ts::text) AS record_id,
+               hub, 'publish_metrics' AS job, 'publish_metrics' AS service,
+               scans_last_minute, baseline_scans_last_minute,
+               late_percent, baseline_late_percent,
+               ts AS observed_at, 'logistics.hub_metrics' AS source_table
+        FROM observed
+        ORDER BY hub
         LIMIT :limit
     """,
     EvidenceCategory.DATA_FRESHNESS: """
@@ -119,10 +149,26 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
         LIMIT :limit
     """,
     EvidenceCategory.LINEAGE: """
+        WITH RECURSIVE paths AS (
+            SELECT component, reads_from, 1 AS depth,
+                   ARRAY[component, reads_from]::text[] AS visited
+            FROM ops.lineage
+            UNION ALL
+            SELECT paths.component, edge.reads_from, paths.depth + 1,
+                   paths.visited || edge.reads_from
+            FROM paths
+            JOIN ops.lineage AS edge ON edge.component = paths.reads_from
+            WHERE paths.depth < 8 AND NOT edge.reads_from = ANY(paths.visited)
+        ), unique_paths AS (
+            SELECT DISTINCT ON (component, reads_from) component, reads_from, depth
+            FROM paths
+            ORDER BY component, reads_from, depth
+        )
         SELECT md5(component || ':' || reads_from) AS record_id,
                component, reads_from, 'ops.lineage' AS source_table
-        FROM ops.lineage
-        ORDER BY component, reads_from
+        FROM unique_paths
+        ORDER BY CASE WHEN component LIKE 'job:%' AND reads_from LIKE 'job:%'
+                      THEN 0 ELSE 1 END, depth, component, reads_from
         LIMIT :limit
     """,
     EvidenceCategory.HISTORICAL_INCIDENTS: """
@@ -197,6 +243,10 @@ class PostgresEvidenceProvider(EvidenceProvider):
         since_value = min(since_values, default=incident.created_at)
         if since_value.tzinfo is None:
             since_value = since_value.replace(tzinfo=UTC)
+        detected_at = max((signal.observed_at for signal in incident.signals),
+                          default=incident.created_at)
+        if detected_at.tzinfo is None:
+            detected_at = detected_at.replace(tzinfo=UTC)
 
         try:
             with self.engine.connect() as connection:
@@ -209,21 +259,41 @@ class PostgresEvidenceProvider(EvidenceProvider):
                     parameters = {"limit": min(limit, self.max_rows)}
                     if ":since" in query:
                         parameters["since"] = since_value
+                    if ":detected_at" in query:
+                        parameters["detected_at"] = detected_at
                     rows = connection.execute(
                         text(query), parameters
                     ).mappings().fetchmany(min(limit, self.max_rows))
-        except Exception:
+        except Exception as exc:
             # Driver exceptions can include connection details. Keep them out of
             # logs, case files, and incident reports; callers receive only category.
-            raise RuntimeError(f"PostgreSQL evidence query failed for {category.value}") from None
+            original = getattr(exc, "orig", exc)
+            sqlstate = getattr(original, "sqlstate", None)
+            if not (isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate)):
+                sqlstate = "unknown"
+            driver_error = type(original).__name__
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", driver_error):
+                driver_error = "unknown"
+            LOGGER.warning(
+                "PostgreSQL evidence query failed category=%s sqlstate=%s driver_error=%s",
+                category.value, sqlstate, driver_error,
+            )
+            raise RuntimeError(
+                f"PostgreSQL evidence query failed for {category.value} "
+                f"(SQLSTATE {sqlstate}; driver_error={driver_error})"
+            ) from None
 
         result = []
+        seen_ids = set()
         for row in rows:
             content = _mask_row(category, dict(row))
             record_id = str(content.get("record_id") or hashlib.sha256(
                 repr(sorted(content.items())).encode("utf-8")
             ).hexdigest())
             stable_id = uuid5(NAMESPACE_URL, f"shaastra-platform:{category.value}:{record_id}")
+            if stable_id in seen_ids:
+                continue
+            seen_ids.add(stable_id)
             source_table = str(content.get("source_table") or "platform-postgresql")
             result.append(Evidence(
                 id=stable_id,

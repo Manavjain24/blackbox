@@ -53,6 +53,13 @@ class MockEvidenceProvider:
                 "incident-archive", "A previous timeout event affected a different pipeline.",
                 {"prior_incident": "INC-***", "resolution": "restore stable timeout"},
             ),
+            EvidenceCategory.METRICS: (
+                "mock-metrics", "Pipeline throughput is below its historical baseline.",
+                {"hub": "BOM", "job": "publish_metrics", "service": "publish_metrics",
+                 "scans_last_minute": 20, "baseline_scans_last_minute": 114,
+                 "late_percent": 8, "baseline_late_percent": 8,
+                 "observed_at": "2026-12-24T08:20:00Z"},
+            ),
         }
         if self.scenario not in {"configuration_change", "insufficient"}:
             raise ValueError("mock evidence scenario must be configuration_change or insufficient")
@@ -60,6 +67,7 @@ class MockEvidenceProvider:
         if self.scenario == "insufficient" and category in {
             EvidenceCategory.CONFIGURATION, EvidenceCategory.LOGS,
             EvidenceCategory.LINEAGE, EvidenceCategory.HISTORICAL_INCIDENTS,
+            EvidenceCategory.METRICS,
         }:
             source = "mock-unavailable"
             summary = (

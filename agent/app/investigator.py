@@ -1,6 +1,7 @@
 """Bounded multi-round investigation with Python-enforced evidence permissions."""
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar
 
@@ -85,15 +86,47 @@ class Investigator:
                     state.steps.append("Check selector found no useful permitted check.")
                     break
                 if selection.category not in remaining:
-                    raise ValueError(
-                        "model selected a check outside the permitted toolbox or duplicated one"
+                    # Keep tool permissions in Python and recover from a local model repeating
+                    # an already completed check. Pick the next useful category deterministically.
+                    priority = (
+                        EvidenceCategory.CONFIGURATION,
+                        EvidenceCategory.METRICS,
+                        EvidenceCategory.LOGS,
+                        EvidenceCategory.LINEAGE,
+                        EvidenceCategory.HISTORICAL_INCIDENTS,
+                        EvidenceCategory.PIPELINE_HISTORY,
+                        EvidenceCategory.DATA_FRESHNESS,
                     )
+                    selected = next(item for item in priority if item in remaining)
+                    state.steps.append(
+                        "Check selector returned an unavailable category; "
+                        f"continued with permitted check: {selected.value}."
+                    )
+                    selection.category = selected
                 self._collect(case, selection.category)
                 state.rounds += 1
                 self._evaluate(case)
                 self._save(case)
         except (ModelProviderError, ToolExecutionError, EvidenceReferenceError, ValueError) as exc:
-            state.steps.append(f"Investigation stopped safely: {type(exc).__name__}.")
+            message = str(exc)
+            sqlstate = re.search(r"\bSQLSTATE ([0-9A-Z]{5}|unknown)\b", message)
+            driver_error = re.search(
+                r"\bdriver_error=([A-Za-z][A-Za-z0-9_]{0,63})\b", message
+            )
+            timeout = re.search(r"evidence check timed out: ([a-z_]+)", message)
+            failed_check = re.search(r"evidence check failed: ([a-z_]+):", message)
+            if sqlstate:
+                error_class = f", database error {driver_error.group(1)}" if driver_error else ""
+                detail = f" (SQLSTATE {sqlstate.group(1)}{error_class})"
+            elif timeout:
+                detail = f" ({timeout.group(1)} check timed out)"
+            elif failed_check:
+                detail = f" ({failed_check.group(1)} check failed; provider details hidden)"
+            else:
+                detail = ""
+            state.steps.append(
+                f"Investigation stopped safely: {type(exc).__name__}{detail}."
+            )
             state.status = InvestigationStatus.FAILED
         best = max(state.hypotheses, key=lambda item: item.confidence, default=None)
         confirmed = best is not None and best.status == HypothesisStatus.CONFIRMED

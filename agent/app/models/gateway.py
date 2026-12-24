@@ -72,9 +72,13 @@ _EVIDENCE_FIELD_ALLOWLIST = {
         "setting", "parameter", "before", "after", "changed_at", "service",
         "change_type", "permission_change",
     },
-    EvidenceCategory.LINEAGE: {"dataset", "upstream", "service"},
+    EvidenceCategory.LINEAGE: {"dataset", "upstream", "service", "component", "reads_from"},
     EvidenceCategory.HISTORICAL_INCIDENTS: {
         "incident_type", "severity", "occurred_at", "service", "resolution_code",
+    },
+    EvidenceCategory.METRICS: {
+        "hub", "job", "service", "scans_last_minute", "baseline_scans_last_minute",
+        "late_percent", "baseline_late_percent", "observed_at",
     },
 }
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,95}$")
@@ -126,7 +130,9 @@ def _safe_structured_value(key: str, value: Any) -> Any:
     if key in timestamp_fields:
         return _safe_timestamp(value)
     numeric_fields = {
-        "attempts", "duration_seconds", "watermark_lag_minutes", "expected_interval_minutes"
+        "attempts", "duration_seconds", "watermark_lag_minutes", "expected_interval_minutes",
+        "scans_last_minute", "baseline_scans_last_minute", "late_percent",
+        "baseline_late_percent",
     }
     if key in numeric_fields:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -309,11 +315,17 @@ class OllamaProvider:
         self.model, self.timeout = model, timeout
 
     def complete_json(self, role: ModelRole, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.complete_typed_json(role, payload, None)
+
+    def complete_typed_json(
+        self, role: ModelRole, payload: dict[str, Any], response_schema: dict[str, Any] | None
+    ) -> dict[str, Any]:
         try:
             response = httpx.post(self.endpoint, json={
                 "model": self.model,
                 "stream": False,
-                "format": "json",
+                "format": response_schema or "json",
+                "options": {"temperature": 0},
                 "messages": [
                     {"role": "system", "content": _system_prompt(role)},
                     {"role": "user", "content": json.dumps(payload, default=str)},
@@ -380,7 +392,13 @@ class ModelGateway:
 
     def generate(self, role: ModelRole, payload: dict[str, Any], response_type: type[T]) -> T:
         try:
-            raw = self.local.complete_json(role, payload)
+            typed_completion = getattr(self.local, "complete_typed_json", None)
+            if callable(typed_completion):
+                raw = typed_completion(
+                    role, payload, response_type.model_json_schema(mode="validation")
+                )
+            else:
+                raw = self.local.complete_json(role, payload)
             LOGGER.info("model provider=%s role=%s", self.local.name, role.value)
             return response_type.model_validate(raw)
         except (ModelProviderError, ValidationError) as local_error:
