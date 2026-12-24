@@ -149,7 +149,12 @@ def generate_report(case: CaseFile, result: InvestigationResult,
             report.human_next_steps = list(baseline.human_next_steps)
             report.investigation_steps = list(baseline.investigation_steps)
             return report
-        except (EvidenceReferenceError, ValueError, ModelProviderError):
+        except ModelProviderError:
+            # Provider outages do not imply invalid evidence. The deterministic
+            # baseline already resolves every reference against the case file.
+            validate_report_evidence(baseline, available)
+            return baseline
+        except (EvidenceReferenceError, ValueError):
             if attempt == 0:
                 payload["validation_error"] = (
                     "Prior response cited unavailable evidence; cite only supplied IDs."

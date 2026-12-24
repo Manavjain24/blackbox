@@ -841,3 +841,36 @@ def test_platform_configuration_change_values_are_typed_and_secret_values_masked
     assert secret.content["before"] == "[REDACTED]"
     assert secret.content["after"] == "[REDACTED]"
     assert "old-secret" not in secret.summary
+
+
+def test_phone_masking_preserves_incident_ids_and_decimal_metrics() -> None:
+    from app.detector_client import mask_signal_text
+    from app.toolbox.postgres import _mask
+
+    value = "INC-20261224-143837 watermark lag 0.048592716 minutes phone +1 901 555 0123"
+    masked_signal = mask_signal_text(value)
+    masked_evidence = _mask(value)
+    for masked in (masked_signal, masked_evidence):
+        assert "INC-20261224-143837" in masked
+        assert "0.048592716" in masked
+        assert "+1 901 555 0123" not in masked
+        assert "[REDACTED_PHONE]" in masked
+
+
+def test_reporter_provider_failure_uses_validated_baseline() -> None:
+    case = make_case()
+    result = investigator_result(case)
+
+    class OfflineReporter:
+        calls = 0
+
+        def generate(self, role, payload, response_type):
+            self.calls += 1
+            raise ModelProviderError("Ollama connection refused")
+
+    reporter = OfflineReporter()
+    report = generate_report(case, result, reporter)
+    assert reporter.calls == 1
+    assert report.status == IncidentStatus.UNDETERMINED
+    assert report.diagnosis == result.diagnosis
+    assert "evidence-reference validation" not in report.diagnosis

@@ -11,6 +11,11 @@ from uuid import NAMESPACE_URL, uuid5
 
 from app.contracts import DetectorSignal, Incident, Severity
 
+_PHONE_PATTERN = (
+    r"(?<![\w.-])(?:\+\d[\d ()-]{8,}\d|\(?\d{3}\)?[ -]\d{3}[ -]\d{4}|\d{10})"
+    r"(?![\w.-])"
+)
+
 
 class DetectorClient(Protocol):
     def get_signals(self) -> list[DetectorSignal]: ...
@@ -109,7 +114,7 @@ def _parse_time(value: object) -> datetime:
 
 def mask_signal_text(value: str) -> str:
     value = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", value)
-    value = re.sub(r"(?<!\w)\+?\d[\d ()-]{8,}\d(?!\w)", "[REDACTED_PHONE]", value)
+    value = re.sub(_PHONE_PATTERN, "[REDACTED_PHONE]", value)
     value = re.sub(
         r"(?i)(token|password|secret|api[_-]?key)(\s*[=:]\s*)[^\s,;]+",
         r"\1\2[REDACTED]", value,

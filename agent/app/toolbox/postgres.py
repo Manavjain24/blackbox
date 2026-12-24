@@ -5,6 +5,7 @@ import hashlib
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -12,6 +13,11 @@ from sqlalchemy import Engine, create_engine, text
 
 from app.contracts import Evidence, EvidenceCategory, Incident
 from app.toolbox.providers import EvidenceProvider
+
+_PHONE_PATTERN = (
+    r"(?<![\w.-])(?:\+\d[\d ()-]{8,}\d|\(?\d{3}\)?[ -]\d{3}[ -]\d{4}|\d{10})"
+    r"(?![\w.-])"
+)
 
 PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
     EvidenceCategory.PIPELINE_HISTORY: """
@@ -285,7 +291,7 @@ def _summary(category: EvidenceCategory, content: dict[str, Any]) -> str:
 
 def _mask(value: str) -> str:
     value = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", value)
-    value = re.sub(r"(?<!\w)\+?\d[\d ()-]{8,}\d(?!\w)", "[REDACTED_PHONE]", value)
+    value = re.sub(_PHONE_PATTERN, "[REDACTED_PHONE]", value)
     value = re.sub(
         r"(?i)(token|password|secret|api[_-]?key)(\s*[=:]\s*)[^\s,;]+",
         r"\1\2[REDACTED]",
@@ -305,6 +311,8 @@ def _mask_value(value: Any, key: str = "") -> Any:
         return "[REDACTED]"
     if isinstance(value, str):
         return _mask(value)
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
     if isinstance(value, datetime):
         return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
     if isinstance(value, dict):
