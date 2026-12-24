@@ -1,0 +1,55 @@
+# The whole platform. One command starts it: docker compose up -d
+services:
+  db:                         # the live PostgreSQL database
+    image: postgres:17
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: ${ADMIN_PASSWORD}
+      POSTGRES_DB: logistics
+      PIPELINE_PASSWORD: ${PIPELINE_PASSWORD}
+      AGENT_PASSWORD: ${AGENT_PASSWORD}
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d logistics -h 127.0.0.1"]
+      interval: 3s
+      retries: 20
+
+  simulator:                  # pretends to be the scanners in five hubs
+    build: .
+    command: python -u simulator.py
+    volumes: ["./platform:/app:ro"]
+    environment:
+      DB_URL: postgresql://admin:${ADMIN_PASSWORD}@db/logistics
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+  pipeline:                   # the data platform that will break
+    build: .
+    command: python -u pipeline.py
+    volumes: ["./platform:/app:ro"]
+    environment:
+      DB_URL: postgresql://pipeline:${PIPELINE_PASSWORD}@db/logistics
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+  detector:                   # the rules that notice trouble; logs in read-only
+    build: .
+    command: python -u watch_platform.py
+    volumes:
+      - ./platform:/app:ro
+      - ./signals:/signals
+    environment:
+      DB_URL: postgresql://agent_ro:${AGENT_PASSWORD}@db/logistics
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+  chaos:                      # breaks things on purpose, only when you ask
+    build: .
+    profiles: ["manual"]      # never starts on its own
+    entrypoint: python faults.py
+    volumes: ["./chaos:/app:ro"]
+    environment:
+      DB_URL: postgresql://admin:${ADMIN_PASSWORD}@db/logistics
