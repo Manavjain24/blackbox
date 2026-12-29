@@ -1,13 +1,25 @@
-# Local credentials and environment
+# Local credentials and environment (the .env.example templates are kept)
 .env
-.env.*.local
-.venv/
+.env.*
+!.env.example
+*.pem
+*.key
 
-# Python bytecode and tooling caches
+# Virtual environments
+.venv/
+venv/
+
+# Python bytecode, builds and tooling caches
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 
 # Generated platform signals and investigation runtime data
 signals/*.json
@@ -19,11 +31,19 @@ agent/reports/*.html
 /INC-*.json
 /INC-*.html
 
+# Docker
+docker-compose.override.yml
+
+# Logs and temporary files
+*.log
+*.tmp
+
 # Editors and operating systems
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+desktop.ini
 
 # Office lock files
 ~$*

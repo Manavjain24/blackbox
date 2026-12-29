@@ -1,5 +1,11 @@
 # Self-Healing Platform
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
+[![PostgreSQL 17](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)](db/)
+[![Ollama qwen3:4b](https://img.shields.io/badge/Ollama-qwen3%3A4b-000000?logo=ollama&logoColor=white)](https://ollama.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+
 **An AI agent that finds what broke in a data platform, proves the cause, recommends a fix, and
 then stops for a human.** Built for the SHAASTRA 2027 hackathon, Level 1 and Level 2.
 
@@ -24,6 +30,26 @@ The other two faults show the limits:
 - `rename_field` is detected, but the agent reports the cause as **undetermined** and proposes
   no fix. It does not yet have a check that looks inside the raw scans.
 - `wrong_clock` can be injected, but it has not been retested with the current agent.
+
+## What the human sees
+
+The agent finishes with one page like this, from the live `tiny_batch` run. It gives the
+diagnosis first:
+
+![Approval package showing the confirmed root cause at 90% confidence](docs/screenshots/tiny-batch-diagnosis.png)
+
+Then it recommends a fix, with the options, checks and exact command for a person to review:
+
+![Recommended fix with two options, checks before approving and the command to run](docs/screenshots/tiny-batch-fix.png)
+
+<details>
+<summary>The same pages for <code>lost_permission</code></summary>
+
+![Approval package for the lost permission incident at 95% confidence](docs/screenshots/lost-permission-diagnosis.png)
+
+![Recommended fix that restores read access to one table](docs/screenshots/lost-permission-fix.png)
+
+</details>
 
 ## How it works
 
@@ -179,10 +205,11 @@ The pipeline logs a fake password on purpose, so that masking can be demonstrate
 │   └── tests/
 ├── chaos/faults.py                  Injects and resets faults
 ├── db/                              Schema, roles and audit triggers
-├── docs/                            Contracts and sample reports
+├── docs/                            Contracts, sample reports and screenshots
 ├── platform/                        Simulator, pipeline and detector
 ├── signals/                         Detector output, one file per incident
-└── docker-compose.yml
+├── docker-compose.yml
+└── LICENSE
 ```
 
 ## Tests
@@ -210,3 +237,7 @@ live run.
 - [Presentation (PowerPoint)](self-healing-platform-level-1-and-2.pptx)
 
 Built with PostgreSQL 17, Docker Compose, Python, Pydantic, SQLAlchemy and Ollama.
+
+## License
+
+Released under the [MIT License](LICENSE).
