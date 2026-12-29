@@ -1,0 +1,109 @@
+<!doctype html>
+
+
+
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Incident: INC-20261229-173616</title><style>
+body { font: 16px/1.55 system-ui, sans-serif; color: #1c2430; background: #fff;
+       max-width: 60rem; margin: 0 auto; padding: 2rem 1.25rem; }
+h1 { margin: 0 0 .25rem; } h2 { margin-top: 2.25rem; border-bottom: 1px solid #d5dae1; }
+h3 { margin: 1.5rem 0 .25rem; } li { margin: .3rem 0; overflow-wrap: anywhere; }
+.gate { border: 2px solid #b45309; background: #fff7ed; padding: 1rem 1.25rem; margin: 1.5rem 0; }
+.gate.none { border-color: #64748b; background: #f8fafc; } .gate p { margin: .25rem 0; }
+table { border-collapse: collapse; width: 100%; } .wide { overflow-x: auto; }
+th, td { border: 1px solid #d5dae1; padding: .5rem .6rem; text-align: left; vertical-align: top; }
+th { background: #f1f4f8; } .sign td { height: 2.25rem; }
+pre { background: #f1f4f8; padding: .6rem .8rem; margin: .4rem 0; white-space: pre-wrap;
+      overflow-wrap: anywhere; } .muted { color: #55606e; }
+</style></head><body>
+<h1>Incident: INC-20261229-173616</h1>
+<p>Status: diagnosed | Severity: medium</p>
+<div class="gate"><p><strong>Waiting for human approval</strong></p>
+
+<p>The agent has stopped here. A fix is proposed below, nothing has been changed, and nothing will change until a human approves it and carries it out.</p>
+<p>Changes applied by the agent: none.</p></div>
+<h2>What happened?</h2><p>hub dashboard: BOM shows 11 scans in the last minute, usually about 118 (and 4 more)</p>
+<h2>What was affected?</h2><p>logistics.hub_metrics</p>
+<p>Started at: 2026-12-29 17:35:56+00:00</p>
+<p>Blast radius: logistics.hub_metrics</p>
+<p>Severity rationale: Detector classified the incident as medium.</p>
+<h2>Diagnosis</h2>
+<p>Root cause: Changing ingest.batch_size from 500 to 5 caused scans per minute at BOM to drop from about 104 to 11.</p>
+
+<p>Confirmed root cause: yes</p>
+<p>Confidence: 90%</p>
+<p>Root cause confirmed by corroborating evidence.</p>
+<h2>Causal chain</h2>
+<ol><li>ingest.batch_size changed from 500 to 5 before the related execution.</li></ol>
+
+<h2>Recommended fix</h2>
+<p><strong>Set ingest.batch_size back from 5 to its last known good value, 500.</strong></p>
+<div class="wide"><table><tr><th>Target</th><th>Value now</th><th>Proposed value</th></tr>
+<tr><td>ingest.batch_size</td><td>5</td>
+<td>500</td></tr></table></div>
+<h3>Options considered</h3>
+<div class="wide"><table><tr><th>Option</th><th>Trade-off</th><th>Recommended</th></tr>
+<tr><td>Set ingest.batch_size back to 500 in one change.</td><td>Fastest recovery, to a value that worked before. Any queued work is processed in one burst.</td>
+<td>Yes</td></tr><tr><td>Set ingest.batch_size to 252, check, then set it to 500.</td><td>Smaller burst of queued work, but slower recovery and two changes to supervise. The value 252 has not been used before.</td>
+<td>No</td></tr></table></div>
+<p class="muted">The model chose this option. Its reason, which
+has not been checked: 
+The evidence shows that changing ingest.batch_size from 500 to 5 caused BOM scans per minute to drop from 104 to 11. Restoring to the previous value of 500 directly addresses the root cause without introducing additional complexity or risk.</p>
+<h3>Before approving</h3><ol><li>Ask who made the change at 2026-12-29 17:35:13.712237+00:00 (recorded as admin) whether it was intended.
+</li><li>Confirm that ingest.batch_size is still 5. If it is not, reject this package and investigate again.
+<pre>SELECT value FROM ops.config WHERE key = &#39;ingest.batch_size&#39;;</pre></li><li>Confirm whether ingest_scans reads ingest.batch_size on every run or needs a restart to pick it up.
+</li></ol>
+<h3>Steps for a human to carry out after approval</h3><ol><li>Set ingest.batch_size to 500. Expect exactly one updated row; if none was updated, stop, because the setting is no longer what this package saw.
+<pre>UPDATE ops.config SET value = &#39;500&#39; WHERE key = &#39;ingest.batch_size&#39; AND value = &#39;5&#39;;</pre></li></ol>
+<h2>Risks</h2>
+<div class="wide"><table><tr><th>Level</th><th>Risk</th><th>Mitigation</th></tr>
+<tr><td>medium</td><td>Work that queued up while ingest.batch_size was 5 is processed in a burst, so ingest_scans runs longer and volumes may briefly exceed normal.</td>
+<td>Make the change in a quiet period if possible and watch run duration for the first few minutes. A short spike above normal is expected.</td></tr><tr><td>medium</td><td>The change to 5 may have been deliberate, and undoing it could bring back whatever it was meant to solve.</td>
+<td>Ask whoever made the change before approving.</td></tr><tr><td>low</td><td>The confirmed cause may not be the only one, so the fix may only partly help.</td>
+<td>Run every validation check, and roll back or investigate again if one fails.</td></tr></table></div>
+<h2>Impact</h2><ul><li>Changes one shared setting, ingest.batch_size, for every later run of ingest_scans. No business data is edited or deleted.</li><li>Also affects what depends on it: build_eta, publish_metrics.</li><li>Expected recovery in scans per minute: BOM from 11 to about 104; DEL from 8 to about 99; DXB from 11 to about 106; IND from 13 to about 98; MEM from 12 to about 113.</li><li>If nothing is done, ingest.batch_size stays at 5 and the symptom continues: hub dashboard: BOM shows 11 scans in the last minute, usually about 118 (and 4 more)</li></ul>
+
+<h2>Validation</h2><p>How to tell that the fix worked:</p>
+<ol><li>Scans per minute at each affected hub, two minutes after the change.<br>Expected: BOM at least 84 (usually 104); DEL at least 79 (usually 99); DXB at least 85 (usually 106); IND at least 78 (usually 98); MEM at least 90 (usually 113).
+<pre>SELECT DISTINCT ON (hub) hub, scans_last_minute, late_percent, ts FROM logistics.hub_metrics ORDER BY hub, ts DESC;</pre></li><li>Recent runs of ingest_scans and the jobs that depend on it.<br>Expected: Every run in the last minute succeeded.
+<pre>SELECT job, status, error, started_at FROM ops.job_runs WHERE started_at &gt; now() - interval &#39;1 minute&#39; ORDER BY started_at DESC;</pre></li><li>The fix is in the audit trail.<br>Expected: The approved change appears, made by the person who carried it out, and no other change appears after it.
+<pre>SELECT ts, actor, what FROM ops.changes ORDER BY ts DESC LIMIT 5;</pre></li><li>The detector stays quiet.<br>Expected: No new signal for ten minutes after the change.
+</li></ol>
+<h2>Rollback</h2><p>Roll back if any of these happens:</p><ul><li>Runs of ingest_scans start failing, or keep getting slower for more than five minutes.</li><li>The validation checks have not passed ten minutes after the change.</li><li>Any hub or job that was healthy before the change becomes abnormal.</li></ul>
+
+<p>How to roll back:</p><ol><li>Set ingest.batch_size back to 5, the value it had before this fix. This also brings the original symptom back, so use it only if the fix made things worse.
+<pre>UPDATE ops.config SET value = &#39;5&#39; WHERE key = &#39;ingest.batch_size&#39; AND value = &#39;500&#39;;</pre></li><li>Confirm the value, then escalate to the owner of the setting, because the incident is still open.
+<pre>SELECT value FROM ops.config WHERE key = &#39;ingest.batch_size&#39;;</pre></li></ol>
+<h2>Approval decision</h2>
+<p>To be completed by a human. The agent cannot approve or carry out its own proposal.</p>
+<table class="sign"><tr><th>Approve or reject</th><td></td></tr><tr><th>Name</th><td></td></tr>
+<tr><th>Date and time</th><td></td></tr><tr><th>Conditions</th><td></td></tr></table>
+
+<h2>Human next steps</h2><ul><li>Read the proposed fix, its risks and its rollback, then approve or reject it.</li><li>If approved, a platform administrator carries out the steps by hand.</li><li>Run the validation checks afterwards and roll back if a trigger is met.</li></ul>
+
+<h2>Observed evidence</h2>
+<ul>
+<li><code>afd474c6-b2a6-5817-940f-3784e4e13590</code> detector_signal: hub dashboard: BOM shows 11 scans in the last minute, usually about 118 (and 4 more)</li>
+<li><code>41005bac-9b8b-5897-89e0-5a5524a0c989</code> pipeline_history: Job publish_metrics status=success failure=none</li>
+<li><code>1cc9a231-389e-5e06-b1ed-12b563685c2d</code> pipeline_history: Job build_eta status=success failure=none</li>
+<li><code>05e41704-2d1b-5890-8d88-88cf8ad55bdc</code> pipeline_history: Job ingest_scans status=success failure=none</li>
+<li><code>0bcbca05-dd29-53ea-b1bc-7647cf649b84</code> pipeline_history: Job publish_metrics status=success failure=none</li>
+<li><code>a8b5eeef-31e3-5477-9c14-9aefe2320bd7</code> pipeline_history: Job build_eta status=success failure=none</li>
+<li><code>73fa931c-d285-5c64-b8dc-d18902912d94</code> configuration: Configuration ingest.batch_size changed from 500 to 5</li>
+<li><code>f8485564-0dcd-5be1-90d2-737d9a6dd819</code> configuration: Configuration permission:logistics.package_scans changed from none to read</li>
+<li><code>47869fc8-c591-58cc-b904-317a459e4a7a</code> configuration: Configuration permission:logistics.package_scans changed from none to read</li>
+<li><code>e96e7e57-c161-5298-bcf8-ef5c14ef0a8b</code> metrics: BOM: 11 scans in the last minute (usually 104), 16% late (usually 13%)</li>
+<li><code>3333b588-5dc1-5a17-adb6-110c093fb787</code> metrics: DEL: 8 scans in the last minute (usually 99), 15% late (usually 16%)</li>
+<li><code>b4f8f4ea-33c7-59fe-a9bc-7e77f52ce462</code> metrics: DXB: 11 scans in the last minute (usually 106), 0% late (usually 11%)</li>
+<li><code>c87fb47c-d042-5e77-beb0-22fce7abcbaa</code> metrics: IND: 13 scans in the last minute (usually 98), 9% late (usually 13%)</li>
+<li><code>3a77a250-2cec-5308-ae9e-500402bc673f</code> metrics: MEM: 12 scans in the last minute (usually 113), 17% late (usually 13%)</li>
+<li><code>109bcfe3-cdcd-506b-a786-b47f7a2828af</code> lineage: job:build_eta reads from job:ingest_scans</li>
+<li><code>f69a289f-d170-55cd-b993-0dab0fc3ebd6</code> lineage: job:publish_metrics reads from job:build_eta</li>
+<li><code>64fdf8f5-91b5-5bbf-a252-cab187f79b6f</code> lineage: job:publish_metrics reads from job:ingest_scans</li>
+<li><code>7eb712ae-75ad-5cfa-8829-5533d9980972</code> lineage: hub_dashboard reads from logistics.hub_metrics</li>
+<li><code>c247e150-b0b4-5cda-b056-d3df811ffda9</code> lineage: job:build_eta reads from logistics.package_scans</li></ul>
+<h2>Alternative causes rejected</h2><p>None recorded.</p>
+<h2>Missing evidence</h2><ul><li>A successful recovery run confirming the affected job recovered.</li><li>A current downstream watermark confirming data freshness recovered.</li></ul>
+
+</body></html>

@@ -110,7 +110,7 @@ postgresql+psycopg://agent_ro:<AGENT_PASSWORD>@127.0.0.1:5433/logistics
 Do not paste, log, or commit actual passwords. If the password contains URL-reserved
 characters, percent-encode it in the URL. Local model settings are `LOCAL_MODEL_URL`,
 `LOCAL_MODEL_NAME`, and `MODEL_TIMEOUT_SECONDS`; defaults are the local Ollama endpoint,
-`qwen2.5:7b`, and 20 seconds. Hosted fallback is disabled unless explicitly configured.
+`qwen3:4b`, and 480 seconds. Hosted fallback is disabled unless explicitly configured.
 
 ## Main commands
 

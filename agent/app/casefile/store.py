@@ -17,6 +17,8 @@ from app.contracts import (
 
 
 class CaseFile(BaseModel):
+    """Everything known about one incident: evidence, investigation state, result and report."""
+
     incident: Incident
     evidence: list[Evidence] = Field(default_factory=list)
     state: InvestigationState
@@ -25,6 +27,7 @@ class CaseFile(BaseModel):
 
     @model_validator(mode="after")
     def evidence_ids_are_unique(self) -> CaseFile:
+        """Reject parts from another incident, and citations of evidence the case lacks."""
         if self.state.incident_id != self.incident.id:
             raise ValueError("case state belongs to a different incident")
         if self.result is not None and self.result.incident_id != self.incident.id:
@@ -36,6 +39,7 @@ class CaseFile(BaseModel):
             raise ValueError("case file evidence IDs must be unique")
         if any(item.incident_id not in (None, self.incident.id) for item in self.evidence):
             raise ValueError("case file contains evidence for another incident")
+        # Collect every citation in the case and check that each one resolves.
         known = set(ids)
         references = set(self.state.evidence_ids + self.state.supporting_evidence_ids
                          + self.state.contradicting_evidence_ids)
@@ -55,6 +59,8 @@ class CaseFile(BaseModel):
             references.update(self.report.supporting_evidence_ids)
             references.update(self.report.contradicting_evidence_ids)
             references.update(self.report.observed_fact_ids)
+            if self.report.remediation is not None:
+                references.update(self.report.remediation.evidence_ids)
             for hypothesis in self.report.hypotheses:
                 references.update(hypothesis.supporting_evidence_ids)
                 references.update(hypothesis.contradicting_evidence_ids)
@@ -64,6 +70,8 @@ class CaseFile(BaseModel):
 
 
 class CaseFileStore(Protocol):
+    """Storage interface, so JSON files could be swapped for a database."""
+
     def save(self, case: CaseFile) -> None: ...
     def load(self, incident_id: UUID) -> CaseFile: ...
     def list_ids(self) -> list[UUID]: ...
@@ -71,26 +79,34 @@ class CaseFileStore(Protocol):
 
 
 class JsonCaseFileStore:
+    """Keep one JSON file per incident in a local directory."""
+
     def __init__(self, directory: str | Path) -> None:
+        """Use this directory, creating it if needed."""
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
 
     def _path(self, incident_id: UUID) -> Path:
+        """Return the file that holds this incident."""
         return self.directory / f"{incident_id}.json"
 
     def save(self, case: CaseFile) -> None:
+        """Write to a temporary file, then rename it, so a crash never leaves half a case."""
         path = self._path(case.incident.id)
         temporary = path.with_suffix(".json.tmp")
         temporary.write_text(case.model_dump_json(indent=2), encoding="utf-8")
         temporary.replace(path)
 
     def load(self, incident_id: UUID) -> CaseFile:
+        """Read a case back, re-running every consistency check."""
         return CaseFile.model_validate_json(self._path(incident_id).read_text(encoding="utf-8"))
 
     def list_ids(self) -> list[UUID]:
+        """List the incidents that have a case file."""
         return [UUID(path.stem) for path in self.directory.glob("*.json")]
 
     def find_by_signal_key(self, key: str) -> CaseFile | None:
+        """Find the case already opened for a detector incident, or None."""
         for incident_id in self.list_ids():
             case = self.load(incident_id)
             if any(signal.incident_key == key for signal in case.incident.signals):

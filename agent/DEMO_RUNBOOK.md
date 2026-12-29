@@ -1,5 +1,25 @@
 # Demo runbook
 
+## Level 1 + Level 2 live demo on Windows
+
+Docker Desktop and Ollama must be running. From the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File agent\scripts\live_demo.ps1 -Fault tiny_batch
+```
+
+Use `-Fault lost_permission` for the second scenario. The script starts the platform, waits for
+a healthy baseline, injects the fault, waits for the detector, runs the agent, and opens the
+approval package. It then compares the platform's setting and permission before and after the
+agent ran. Start the platform at least five minutes early to skip the baseline wait. Add
+`-Model mock` if Ollama is unavailable.
+
+In the HTML page, show the approval banner, root cause, recommended fix, risks, impact,
+validation, rollback, and the empty decision form. Reset the platform afterwards with the
+command that the script prints.
+
+## Manual walkthrough
+
 This runbook provides a platform-backed demo using the deterministic mock model and a
 database-independent fallback. Run the first section from `/home/prasad/blackbox`.
 

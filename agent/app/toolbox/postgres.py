@@ -21,6 +21,7 @@ _PHONE_PATTERN = (
 )
 LOGGER = logging.getLogger(__name__)
 
+# Every query the agent can run. A model picks a category and never sees or writes SQL.
 PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
     EvidenceCategory.PIPELINE_HISTORY: """
         SELECT id AS record_id, job, job AS service, status, started_at, finished_at,
@@ -28,7 +29,7 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
                EXTRACT(EPOCH FROM (finished_at - started_at))::integer AS duration_seconds,
                'ops.job_runs' AS source_table
         FROM ops.job_runs
-        WHERE started_at >= :since
+        WHERE started_at >= :since AND started_at <= :detected_at
         ORDER BY started_at DESC
         LIMIT :limit
     """,
@@ -36,7 +37,7 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
         SELECT id AS record_id, job, job AS service, level AS log_level,
                message, ts AS logged_at, 'ops.logs' AS source_table
         FROM ops.logs
-        WHERE ts >= :since
+        WHERE ts >= :since AND ts <= :detected_at
         ORDER BY ts DESC
         LIMIT :limit
     """,
@@ -71,22 +72,12 @@ PLATFORM_EVIDENCE_QUERIES: dict[EvidenceCategory, str] = {
                         WHEN 'ingest' THEN 'ingest_scans'
                         WHEN 'eta' THEN 'build_eta'
                         ELSE NULL END
-                    ELSE CASE (regexp_match(
-                        what, '(GRANT|REVOKE) SELECT ON logistics[.]([A-Za-z_]+)'))[2]
-                        WHEN 'package_scans' THEN 'ingest_scans'
-                        WHEN 'shipment_eta' THEN 'build_eta'
-                        WHEN 'hub_metrics' THEN 'publish_metrics'
-                        ELSE NULL END
+                    ELSE NULL
                END AS job,
                CASE WHEN what ~ '^config ' THEN false ELSE true END AS permission_change,
                CASE WHEN what ~ '^config ' THEN NULL
-                    ELSE CASE (regexp_match(
-                        what, '(GRANT|REVOKE) SELECT ON logistics[.]([A-Za-z_]+)'))[2]
-                        WHEN 'package_scans' THEN 'ingest_scans'
-                        WHEN 'shipment_eta' THEN 'build_eta'
-                        WHEN 'hub_metrics' THEN 'publish_metrics'
-                        ELSE NULL END
-               END AS resource,
+                    ELSE 'pipeline'
+               END AS grantee,
                CASE WHEN what ~ '^config ' THEN NULL
                     ELSE (regexp_match(
                         what, '(GRANT|REVOKE) SELECT ON (logistics[.][A-Za-z_]+)'))[2]
@@ -191,6 +182,7 @@ class PostgresEvidenceProvider(EvidenceProvider):
         statement_timeout_ms: int = 3000,
         max_rows: int = 50,
     ) -> None:
+        """Refuse to start with a query that is not one bounded read."""
         if statement_timeout_ms < 1 or max_rows < 1:
             raise ValueError("timeout and row limit must be positive")
         for category, query in queries.items():
@@ -230,6 +222,7 @@ class PostgresEvidenceProvider(EvidenceProvider):
         limit: int,
         timeout_seconds: float,
     ) -> list[Evidence]:
+        """Run the fixed query for one category and return masked evidence."""
         if not isinstance(category, EvidenceCategory):
             raise ValueError("evidence category is not allowlisted")
         if not 1 <= limit <= self.max_rows:
@@ -251,6 +244,7 @@ class PostgresEvidenceProvider(EvidenceProvider):
         try:
             with self.engine.connect() as connection:
                 with connection.begin():
+                    # A second lock on writing: the agent_ro login is already read-only.
                     connection.exec_driver_sql("SET TRANSACTION READ ONLY")
                     connection.execute(
                         text("SELECT set_config('statement_timeout', :timeout, true)"),
@@ -307,6 +301,7 @@ class PostgresEvidenceProvider(EvidenceProvider):
 
 
 def _mask_row(category: EvidenceCategory, row: dict[str, Any]) -> dict[str, Any]:
+    """Mask one row and tidy its values for the validator."""
     setting = str(row.get("setting", ""))
     safe = {}
     for key, value in row.items():
@@ -334,6 +329,7 @@ def _mask_row(category: EvidenceCategory, row: dict[str, Any]) -> dict[str, Any]
 
 
 def _summary(category: EvidenceCategory, content: dict[str, Any]) -> str:
+    """Describe one row in a sentence."""
     if category == EvidenceCategory.PIPELINE_HISTORY:
         return _mask(
             f"Job {content.get('job')} status={content.get('status')} "
@@ -354,12 +350,27 @@ def _summary(category: EvidenceCategory, content: dict[str, Any]) -> str:
             f"{content.get('dataset')} watermark lag is "
             f"{content.get('watermark_lag_minutes')} minutes"
         )
+    if category == EvidenceCategory.METRICS:
+        return _mask(
+            f"{content.get('hub')}: {_rounded(content.get('scans_last_minute'))} scans in the "
+            f"last minute (usually {_rounded(content.get('baseline_scans_last_minute'))}), "
+            f"{_rounded(content.get('late_percent'))}% late "
+            f"(usually {_rounded(content.get('baseline_late_percent'))}%)"
+        )
     if category == EvidenceCategory.LINEAGE:
         return _mask(f"{content.get('component')} reads from {content.get('reads_from')}")
     return _mask(f"Historical incident: {content.get('summary', '')}")
 
 
+def _rounded(value: Any) -> str:
+    """Format a number for a summary."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{value:.0f}"
+    return "unknown"
+
+
 def _mask(value: str) -> str:
+    """Hide emails, phone numbers and credentials, and limit the length."""
     value = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", value)
     value = re.sub(_PHONE_PATTERN, "[REDACTED_PHONE]", value)
     value = re.sub(
@@ -377,6 +388,7 @@ def _mask(value: str) -> str:
 
 
 def _mask_value(value: Any, key: str = "") -> Any:
+    """Mask any value, including nested ones, and convert database types to plain ones."""
     if re.search(r"(?i)(token|password|secret|api[_-]?key|authorization)", key):
         return "[REDACTED]"
     if isinstance(value, str):

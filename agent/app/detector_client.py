@@ -18,17 +18,22 @@ _PHONE_PATTERN = (
 
 
 class DetectorClient(Protocol):
+    """Anything that can supply signals."""
+
     def get_signals(self) -> list[DetectorSignal]: ...
 
 class StaticDetectorClient:
     """Accept precomputed structured signals; anomaly detection happens upstream."""
     def __init__(self, signals: Iterable[DetectorSignal] = ()) -> None:
+        """Hold a fixed list of signals."""
         self._signals = list(signals)
 
     def get_signals(self) -> list[DetectorSignal]:
+        """Return a copy of the held signals."""
         return list(self._signals)
 
     def submit(self, signal: DetectorSignal) -> None:
+        """Add one more signal."""
         self._signals.append(signal)
 
 def group_signals(signals: Iterable[DetectorSignal]) -> list[Incident]:
@@ -56,9 +61,11 @@ class PlatformSignalFileDetectorClient:
     """Read the platform's documented one-JSON-file-per-incident signal contract."""
 
     def __init__(self, directory: str | Path = "../signals") -> None:
+        """Read from the directory that the detector writes to."""
         self.directory = Path(directory)
 
     def get_signals(self) -> list[DetectorSignal]:
+        """Load every signal file, stopping at the first one that breaks the contract."""
         signals = []
         for path in sorted(self.directory.glob("*.json")):
             try:
@@ -91,6 +98,7 @@ class PlatformSignalFileDetectorClient:
 
 
 def _required_text(payload: dict, key: str) -> str:
+    """Return a field that must be non-empty text."""
     value = payload.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"signal field {key} must be non-empty text")
@@ -98,12 +106,14 @@ def _required_text(payload: dict, key: str) -> str:
 
 
 def _string_list(value: object, name: str) -> list[str]:
+    """Return a field that must be a list of text, without blank items."""
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ValueError(f"signal field {name} must be a list of text")
     return [item.strip() for item in value if item.strip()]
 
 
 def _parse_time(value: object) -> datetime:
+    """Parse an ISO timestamp, insisting on a timezone."""
     if not isinstance(value, str):
         raise ValueError("signal timestamp must be text")
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -113,6 +123,7 @@ def _parse_time(value: object) -> datetime:
 
 
 def mask_signal_text(value: str) -> str:
+    """Hide emails, phone numbers and credentials, and limit the length."""
     value = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", value)
     value = re.sub(_PHONE_PATTERN, "[REDACTED_PHONE]", value)
     value = re.sub(

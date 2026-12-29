@@ -9,7 +9,10 @@ import psycopg
 from psycopg.rows import dict_row
 
 class Reader:
+    """A read-only connection that returns rows as dictionaries."""
+
     def __init__(self, url=None):
+        """Connect with the given URL, or DB_URL, and refuse writes on the client side too."""
         self.db = psycopg.connect(url or os.environ["DB_URL"], row_factory=dict_row)
         self.db.read_only = True
 

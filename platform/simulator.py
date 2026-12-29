@@ -11,6 +11,7 @@ HUBS = ["MEM", "IND", "DEL", "BOM", "DXB"]
 EVENTS = ["ARRIVED", "IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED"]
 
 def new_scan(db, switches):
+    """Create one parcel and send its scan, applying whichever fault switches are active."""
     now = datetime.now(timezone.utc)
     hub = random.choice(HUBS)
     tracking_id = f"FX{random.randrange(10**9, 10**10)}"
@@ -34,6 +35,7 @@ def new_scan(db, switches):
 with psycopg.connect(os.environ["DB_URL"], autocommit=True) as db:
     print("simulator started: five hubs, ten scans a second")
     while True:
+        # Read the switches every second, so an injected fault takes effect at once.
         switches = dict(db.execute("SELECT name, active FROM sim.switches").fetchall())
         for _ in range(10):
             new_scan(db, switches)

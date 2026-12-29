@@ -11,10 +11,12 @@ import psycopg
 db = psycopg.connect(os.environ["DB_URL"], autocommit=True)
 
 def log(job, level, message):
+    """Print a line and store it in ops.logs, where the detector and agent can read it."""
     print(f"{datetime.now():%H:%M:%S} {level} {job}: {message}")
     db.execute("INSERT INTO ops.logs (job, level, message) VALUES (%s,%s,%s)", (job, level, message))
 
 def setting(key):
+    """Read a live setting on every use, so a change in ops.config takes effect at once."""
     return db.execute("SELECT value FROM ops.config WHERE key = %s", (key,)).fetchone()[0]
 
 def ingest_scans():
@@ -32,6 +34,7 @@ def ingest_scans():
                    "VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                    (scan_id, scan["tracking_id"], scan["hub"], scan["event"], scan["scanned_at"]))
         saved += 1
+    # Move past the whole batch, skipped records included, so bad data never blocks the queue.
     if batch:
         db.execute("UPDATE ops.watermarks SET last_id = %s WHERE job = 'ingest_scans'", (batch[-1][0],))
     if saved < len(batch):
@@ -63,6 +66,7 @@ def publish_metrics():
     return done.rowcount, done.rowcount
 
 def run(job):
+    """Run one job and record the outcome. A database error fails the run, not the platform."""
     started = datetime.now(timezone.utc)
     try:
         rows_in, rows_out = job()
@@ -79,6 +83,7 @@ if __name__ == "__main__":
     # and the investigating agent must mask it instead of printing it in a report.
     log("pipeline", "INFO", "starting, connected with password=demo-secret-123")
     while True:
+        # Order matters: each job reads what the one before it wrote.
         for job in (ingest_scans, build_eta, publish_metrics):
             run(job)
         time.sleep(5)

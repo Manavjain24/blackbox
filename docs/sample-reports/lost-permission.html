@@ -1,0 +1,106 @@
+<!doctype html>
+
+
+
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Incident: INC-20261229-174118</title><style>
+body { font: 16px/1.55 system-ui, sans-serif; color: #1c2430; background: #fff;
+       max-width: 60rem; margin: 0 auto; padding: 2rem 1.25rem; }
+h1 { margin: 0 0 .25rem; } h2 { margin-top: 2.25rem; border-bottom: 1px solid #d5dae1; }
+h3 { margin: 1.5rem 0 .25rem; } li { margin: .3rem 0; overflow-wrap: anywhere; }
+.gate { border: 2px solid #b45309; background: #fff7ed; padding: 1rem 1.25rem; margin: 1.5rem 0; }
+.gate.none { border-color: #64748b; background: #f8fafc; } .gate p { margin: .25rem 0; }
+table { border-collapse: collapse; width: 100%; } .wide { overflow-x: auto; }
+th, td { border: 1px solid #d5dae1; padding: .5rem .6rem; text-align: left; vertical-align: top; }
+th { background: #f1f4f8; } .sign td { height: 2.25rem; }
+pre { background: #f1f4f8; padding: .6rem .8rem; margin: .4rem 0; white-space: pre-wrap;
+      overflow-wrap: anywhere; } .muted { color: #55606e; }
+</style></head><body>
+<h1>Incident: INC-20261229-174118</h1>
+<p>Status: diagnosed | Severity: medium</p>
+<div class="gate"><p><strong>Waiting for human approval</strong></p>
+
+<p>The agent has stopped here. A fix is proposed below, nothing has been changed, and nothing will change until a human approves it and carries it out.</p>
+<p>Changes applied by the agent: none.</p></div>
+<h2>What happened?</h2><p>logistics.shipment_eta has had no new rows for 53 seconds (limit 30) (and 3 more)</p>
+<h2>What was affected?</h2><p>logistics.hub_metrics</p>
+<p>Started at: 2026-12-29 17:40:58+00:00</p>
+<p>Blast radius: logistics.hub_metrics</p>
+<p>Severity rationale: Detector classified the incident as medium.</p>
+<h2>Diagnosis</h2>
+<p>Root cause: Access to logistics.package_scans for pipeline was reduced from read to none, so build_eta and publish_metrics failed with permission denied.</p>
+
+<p>Confirmed root cause: yes</p>
+<p>Confidence: 95%</p>
+<p>Root cause confirmed by corroborating evidence.</p>
+<h2>Causal chain</h2>
+<ol><li>permission:logistics.package_scans changed from read to none before the related execution.</li><li>Job build_eta then failed: permission denied for table package_scans.</li><li>Job publish_metrics then failed: permission denied for table package_scans.</li></ol>
+
+<h2>Recommended fix</h2>
+<p><strong>Restore read access to logistics.package_scans for pipeline, as it was before the change.</strong></p>
+<div class="wide"><table><tr><th>Target</th><th>Value now</th><th>Proposed value</th></tr>
+<tr><td>read access to logistics.package_scans for pipeline</td><td>none</td>
+<td>read</td></tr></table></div>
+<h3>Options considered</h3>
+<div class="wide"><table><tr><th>Option</th><th>Trade-off</th><th>Recommended</th></tr>
+<tr><td>Give pipeline read access to logistics.package_scans again.</td><td>Fastest lasting recovery. It undoes a permission change that may have been made for security reasons.</td>
+<td>Yes</td></tr><tr><td>Give pipeline read access to logistics.package_scans until a set review date.</td><td>Same recovery, and the permission is looked at again. If the review is forgotten, the access simply stays.</td>
+<td>No</td></tr></table></div>
+<p class="muted">The model chose this option. Its reason, which
+has not been checked: 
+The evidence shows that the permission for logistics.package_scans was changed from read to none for the pipeline, causing both build_eta and publish_metrics jobs to fail with permission denied. Restoring read access immediately resolves the failure without delaying the review process, as the root-</p>
+<h3>Before approving</h3><ol><li>Ask who made the change at 2026-12-29 17:40:26.277878+00:00 (recorded as admin) whether it was intended.
+</li><li>Confirm that pipeline still has no read access. If it already does, reject this package and check for recovery instead.
+<pre>SELECT has_table_privilege(&#39;pipeline&#39;, &#39;logistics.package_scans&#39;, &#39;SELECT&#39;);</pre></li></ol>
+<h3>Steps for a human to carry out after approval</h3><ol><li>Give pipeline read access to logistics.package_scans again, and nothing more.
+<pre>GRANT SELECT ON logistics.package_scans TO pipeline;</pre></li></ol>
+<h2>Risks</h2>
+<div class="wide"><table><tr><th>Level</th><th>Risk</th><th>Mitigation</th></tr>
+<tr><td>high</td><td>The access may have been removed on purpose, for security or compliance, and restoring it would undo that.</td>
+<td>Get agreement from whoever removed it before approving.</td></tr><tr><td>medium</td><td>Restoring access does not rerun the runs that failed. Data that arrived during the outage may still be missing from downstream tables.</td>
+<td>Compare row counts for the outage window and plan a backfill if they differ.</td></tr><tr><td>low</td><td>The confirmed cause may not be the only one, so the fix may only partly help.</td>
+<td>Run every validation check, and roll back or investigate again if one fails.</td></tr></table></div>
+<h2>Impact</h2><ul><li>Lets pipeline read one table, logistics.package_scans. It gives no write access and edits no data.</li><li>Unblocks build_eta and publish_metrics, which failed with permission denied.</li><li>If nothing is done, build_eta and publish_metrics keep failing and the symptom continues: logistics.shipment_eta has had no new rows for 53 seconds (limit 30) (and 3 more)</li></ul>
+
+<h2>Validation</h2><p>How to tell that the fix worked:</p>
+<ol><li>pipeline can read logistics.package_scans.<br>Expected: The result is true.
+<pre>SELECT has_table_privilege(&#39;pipeline&#39;, &#39;logistics.package_scans&#39;, &#39;SELECT&#39;);</pre></li><li>Recent runs of build_eta and publish_metrics.<br>Expected: Every run in the last minute succeeded, with no permission errors.
+<pre>SELECT job, status, error, started_at FROM ops.job_runs WHERE started_at &gt; now() - interval &#39;1 minute&#39; ORDER BY started_at DESC;</pre></li><li>New rows reach the hub dashboard.<br>Expected: Every hub has a row less than 30 seconds old.
+<pre>SELECT DISTINCT ON (hub) hub, scans_last_minute, late_percent, ts FROM logistics.hub_metrics ORDER BY hub, ts DESC;</pre></li><li>The fix is in the audit trail.<br>Expected: The approved change appears, made by the person who carried it out, and no other change appears after it.
+<pre>SELECT ts, actor, what FROM ops.changes ORDER BY ts DESC LIMIT 5;</pre></li><li>The detector stays quiet.<br>Expected: No new signal for ten minutes after the change.
+</li></ol>
+<h2>Rollback</h2><p>Roll back if any of these happens:</p><ul><li>The owner of the permission says that the access must stay removed.</li><li>pipeline reads data from logistics.package_scans that it should not.</li><li>The validation checks have not passed ten minutes after the change.</li></ul>
+
+<p>How to roll back:</p><ol><li>Remove the read access again. build_eta and publish_metrics will go back to failing, so agree another way to give them the data first.
+<pre>REVOKE SELECT ON logistics.package_scans FROM pipeline;</pre></li><li>Confirm that the access is gone, then escalate, because the incident is still open.
+<pre>SELECT has_table_privilege(&#39;pipeline&#39;, &#39;logistics.package_scans&#39;, &#39;SELECT&#39;);</pre></li></ol>
+<h2>Approval decision</h2>
+<p>To be completed by a human. The agent cannot approve or carry out its own proposal.</p>
+<table class="sign"><tr><th>Approve or reject</th><td></td></tr><tr><th>Name</th><td></td></tr>
+<tr><th>Date and time</th><td></td></tr><tr><th>Conditions</th><td></td></tr></table>
+
+<h2>Human next steps</h2><ul><li>Read the proposed fix, its risks and its rollback, then approve or reject it.</li><li>If approved, a platform administrator carries out the steps by hand.</li><li>Run the validation checks afterwards and roll back if a trigger is met.</li></ul>
+
+<h2>Observed evidence</h2>
+<ul>
+<li><code>cca64e89-fea4-50e0-88c6-033f40b14f91</code> detector_signal: logistics.shipment_eta has had no new rows for 53 seconds (limit 30) (and 3 more)</li>
+<li><code>7ab217e6-8f14-50d5-903c-b3687228a79f</code> pipeline_history: Job publish_metrics status=failed failure=permission denied for table package_scans</li>
+<li><code>e9c8b34e-78d2-5189-852c-43cad56f9cb0</code> pipeline_history: Job build_eta status=failed failure=permission denied for table package_scans</li>
+<li><code>a399406c-3079-5191-88f0-d3376d29dbda</code> pipeline_history: Job ingest_scans status=success failure=none</li>
+<li><code>0e7c8b37-fc95-5fd8-860d-2d74b4c0df00</code> pipeline_history: Job publish_metrics status=failed failure=permission denied for table package_scans</li>
+<li><code>8a41b84e-c7e6-512d-aae4-7fba85168ad2</code> pipeline_history: Job build_eta status=failed failure=permission denied for table package_scans</li>
+<li><code>901a37f1-5ee8-5262-9186-71e04fd249c5</code> configuration: Configuration permission:logistics.package_scans changed from read to none</li>
+<li><code>1a304a85-a0f0-5bf7-b26a-a7bfabaef6db</code> configuration: Configuration ingest.batch_size changed from 5 to 500</li>
+<li><code>ca623c7b-ac8e-512d-a622-98acc9dca2db</code> configuration: Configuration permission:logistics.package_scans changed from none to read</li>
+<li><code>73fa931c-d285-5c64-b8dc-d18902912d94</code> configuration: Configuration ingest.batch_size changed from 500 to 5</li>
+<li><code>f8485564-0dcd-5be1-90d2-737d9a6dd819</code> configuration: Configuration permission:logistics.package_scans changed from none to read</li>
+<li><code>109bcfe3-cdcd-506b-a786-b47f7a2828af</code> lineage: job:build_eta reads from job:ingest_scans</li>
+<li><code>f69a289f-d170-55cd-b993-0dab0fc3ebd6</code> lineage: job:publish_metrics reads from job:build_eta</li>
+<li><code>64fdf8f5-91b5-5bbf-a252-cab187f79b6f</code> lineage: job:publish_metrics reads from job:ingest_scans</li>
+<li><code>7eb712ae-75ad-5cfa-8829-5533d9980972</code> lineage: hub_dashboard reads from logistics.hub_metrics</li>
+<li><code>c247e150-b0b4-5cda-b056-d3df811ffda9</code> lineage: job:build_eta reads from logistics.package_scans</li></ul>
+<h2>Alternative causes rejected</h2><p>None recorded.</p>
+<h2>Missing evidence</h2><ul><li>A successful recovery run confirming the affected job recovered.</li><li>A current downstream watermark confirming data freshness recovered.</li></ul>
+
+</body></html>

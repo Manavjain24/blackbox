@@ -12,6 +12,8 @@ def validate_report_evidence(report: IncidentReport, available_ids: set[UUID]) -
     refs = set(report.supporting_evidence_ids + report.contradicting_evidence_ids
                + report.observed_fact_ids)
     refs.update(item.id for item in report.evidence)
+    if report.remediation is not None:
+        refs.update(report.remediation.evidence_ids)
     for hypothesis in report.hypotheses:
         refs.update(hypothesis.supporting_evidence_ids)
         refs.update(hypothesis.contradicting_evidence_ids)

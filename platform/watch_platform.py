@@ -14,6 +14,7 @@ reader, detector = Reader(), Detector()
 OUT.mkdir(parents=True, exist_ok=True)
 print(f"detector started: checking every {EVERY} seconds, writing signals to {OUT}", flush=True)
 
+# One check per interval. A file is written only when a new incident is confirmed.
 while True:
     signal = detector.step(reader)
     if signal:

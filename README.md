@@ -1,209 +1,212 @@
-# Parcel platform and incident investigation agent
+# Self-Healing Platform
 
-This repository is the SHAASTRA 2027 self-healing platform entry. It contains a small,
-real parcel-delivery data platform, faults that can be injected on demand, a rule-based
-detector, and a Level 1 incident investigation agent. The platform produces the signals;
-the agent reads those signals, gathers allowed evidence, and writes evidence-backed
-incident reports.
+**An AI agent that finds what broke in a data platform, proves the cause, recommends a fix, and
+then stops for a human.** Built for the SHAASTRA 2027 hackathon, Level 1 and Level 2.
 
-## What is inside
+The repository contains a small parcel-delivery data platform, faults you can inject on
+demand, a rule-based detector, and the agent that investigates. Everything runs on one laptop.
+The AI model is `qwen3:4b`, served locally by Ollama.
 
-| Folder or file | What it is |
-| --- | --- |
-| `db/` | PostgreSQL schema, audit triggers, and database roles. |
-| `platform/simulator.py` | Five hubs sending about ten parcel scans per second. |
-| `platform/pipeline.py` | Three jobs that ingest scans, build ETAs, and publish metrics every five seconds. |
-| `platform/detector.py` | Plain rules that notice abnormal metrics. No AI. |
-| `platform/reader.py` | The detector's read-only database access. |
-| `chaos/faults.py` | Manual faults for repeatable demonstrations. |
-| `signals/` | One JSON file per detected incident. |
-| `agent/app/` | Signal ingestion, evidence toolbox, investigator, model gateway, validation, and reporting. |
-| `agent/tests/` | Workflow and provider tests. |
-| `docs/contracts.md` | The signal, evidence, and check contracts shared by platform and agent. |
-| `agent/PROJECT_MASTER_CONTEXT.md` | Detailed project handoff and current implementation status. |
-| `agent/DEMO_RUNBOOK.md` | Copyable commands for a platform-backed and offline recording. |
+## Results
 
-## How the two halves work together
+Live runs on 29 December 2026, with `qwen3:4b` on a laptop CPU:
 
-The detector writes incident JSON files into `signals/`. The agent reads those files,
-stores the signal as its first evidence item, and investigates through a fixed menu of
-checks against the existing PostgreSQL database. The signal shape and integration details
-are documented in [`docs/contracts.md`](docs/contracts.md).
+| Injected fault | Time to detect | Agent run | Total | Root cause found | Confidence |
+| --- | --- | --- | --- | --- | --- |
+| `tiny_batch` | 67 s | 125 s | 3 min 12 s | `ingest.batch_size` changed from 500 to 5 | 90% |
+| `lost_permission` | 55 s | 94 s | 2 min 29 s | Read access to `logistics.package_scans` removed | 95% |
 
-The agent uses Python orchestration and Pydantic contracts. A model may propose a cause
-or a permitted follow-up check. Python enforces the check allowlist, time and tool budgets,
-evidence references, and causal validation. The model cannot send SQL or directly call a
-database tool. If the structured evidence does not support a cause, the report remains
-undetermined.
+These are single runs, so expect the times to vary. The reports they produced are in
+[`docs/sample-reports/`](docs/sample-reports/). Download one and open it in a browser.
 
-The agent's fixed PostgreSQL checks cover:
+The other two faults show the limits:
 
-- Pipeline runs and logs in `ops.job_runs` and `ops.logs`.
-- Configuration and permission audit events in `ops.changes`.
-- Data freshness across the landing feed and logistics outputs.
-- Hub scan and lateness metrics compared with a pre-incident baseline.
-- Data lineage and historical incidents in `ops.lineage` and `ops.past_incidents`.
+- `rename_field` is detected, but the agent reports the cause as **undetermined** and proposes
+  no fix. It does not yet have a check that looks inside the raw scans.
+- `wrong_clock` can be injected, but it has not been retested with the current agent.
 
-For the tiny-batch fault, a confirmed diagnosis requires corroboration: the audited
-`ingest.batch_size` change, a measured scan regression, correct event ordering, and
-supporting pipeline lineage. The report cites the evidence behind the diagnosis.
+## How it works
 
-## Start the platform
+```mermaid
+flowchart LR
+    subgraph Platform["Live platform (Docker)"]
+        SIM[Simulator<br/>5 hubs] --> DB[(PostgreSQL)]
+        PIPE[Pipeline<br/>3 jobs] <--> DB
+        CHAOS[Chaos<br/>fault injector] -.-> DB
+    end
+    DB -->|read-only| DET[Detector<br/>rules, no AI]
+    DET -->|signal JSON| AGENT[Agent]
+    DB -->|fixed read-only checks| AGENT
+    AGENT <-->|narrow questions| LLM[qwen3:4b<br/>Ollama]
+    AGENT --> PKG[Report and<br/>approval package]
+    PKG --> HUMAN{Human decides}
+```
 
-Python 3.11+ is required for the agent. Docker Compose runs PostgreSQL on
-`127.0.0.1:5433` along with the simulator, pipeline, and detector. For a first setup,
-create `.env` and change its three passwords. Keep `.env` private and out of Git.
+1. **Detect.** Every 10 seconds, plain rules compare each hub with its own recent normal. A
+   problem must appear in three checks in a row, and everything abnormal at that moment becomes
+   one incident.
+2. **Investigate.** The agent collects evidence from a fixed menu of read-only checks: job
+   history, logs, setting and permission changes, metrics, freshness, lineage and past
+   incidents. It is limited to six checks per incident.
+3. **Diagnose.** The model proposes a cause. Python confirms it only if the evidence proves it:
+   the change came before the symptom, it is connected to it, and nothing contradicts it.
+4. **Recommend.** For a confirmed cause, Python builds the fix options from a reviewed playbook.
+   The model picks one and gives a reason.
+5. **Stop.** The agent writes an approval package. A human decides, and carries out any change.
+
+### Level 1: find the root cause
+
+- Reports the root cause, causal chain, confidence and cited evidence, as JSON and HTML
+- Rejects any citation that does not match evidence in the case file
+- Says "undetermined" when it cannot prove a cause
+- Saves progress in a case file, so a finished incident is not investigated again
+
+### Level 2: recommend a fix, then wait
+
+- Fix options with trade-offs, risks, impact, validation checks and rollback steps
+- Playbooks for two kinds of change: a setting and a read permission
+- No fix is proposed if the cause is unproven or was already repaired
+- The report format can only record `changes_applied: false`
+
+## Quick start
+
+You need [Docker](https://docs.docker.com/get-docker/) with Compose, Python 3.11 or newer, and
+[Ollama](https://ollama.com/download).
+
+### Try it offline first
+
+This needs only Python. It uses synthetic evidence and a scripted stand-in for the model.
 
 ```bash
-cp .env.example .env
-# Edit ADMIN_PASSWORD, PIPELINE_PASSWORD, and AGENT_PASSWORD in .env.
+python -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -r agent/requirements.txt
+
+cd agent
+python -m app scenario-a         # a cause that can be proven
+python -m app scenario-b         # a cause that cannot
+```
+
+### Run the live demo on Windows
+
+From the repository root, with the packages above installed in `.venv` and both Docker Desktop
+and Ollama running:
+
+```powershell
+Copy-Item .env.example .env      # then change the passwords in .env
+ollama pull qwen3:4b
+powershell -ExecutionPolicy Bypass -File agent\scripts\live_demo.ps1 -Fault tiny_batch
+```
+
+The script starts the platform, waits for a normal baseline, injects the fault, waits for the
+detector, runs the agent and opens the approval package. It also checks that the affected
+setting and permission are the same before and after the agent ran. The first run needs about
+five extra minutes to build the baseline. Use `-Fault lost_permission` for the second scenario,
+or `-Model mock` to run without Ollama.
+
+### Run each step yourself
+
+**1. Start the platform.** Then wait about five minutes, so the detector can learn what is normal.
+
+```bash
+cp .env.example .env             # then change the passwords in .env
 docker compose up --build -d
-docker compose ps
 docker compose logs -f detector
 ```
 
-Give the platform about five minutes to establish its recent baseline before injecting a
-fault. Each fault should appear in the detector within about a minute:
+**2. Inject one fault.** The detector should report it in about a minute.
 
 ```bash
-docker compose --profile manual run --rm chaos rename_field
-docker compose --profile manual run --rm chaos wrong_clock
-docker compose --profile manual run --rm chaos lost_permission
 docker compose --profile manual run --rm chaos tiny_batch
-docker compose --profile manual run --rm chaos reset
 ```
 
-Run one fault at a time. `reset` restores the switches, permissions, and batch size used
-by the supported scenarios.
+| Fault | What it does |
+| --- | --- |
+| `tiny_batch` | Cuts the ingest batch size from 500 to 5 |
+| `lost_permission` | Removes the pipeline's read access to one table |
+| `rename_field` | One hub starts sending a field under a new name |
+| `wrong_clock` | One hub's clock runs six hours ahead |
 
-## What makes the investigation safe
-
-- The investigating account is `agent_ro`. It can read the `landing`, `logistics`, and
-  `ops` schemas and has no access to the `sim` schema or chaos container.
-- Database sessions are read-only, so PostgreSQL refuses writes. The role has a five
-  second statement limit, one second lock limit, and five second idle transaction limit;
-  the agent also applies a three second timeout to its evidence statements.
-- The agent runs fixed parameterized queries and limits result counts. The model never
-  supplies SQL.
-- `ops.changes` audit entries are written by database triggers when configuration or
-  permissions change.
-- Secrets and personal information are masked before evidence is saved. Retrieved text
-  is treated as untrusted data and cannot change agent instructions.
-
-## What is deliberate
-
-- The ingest job skips records missing a required field and logs a count. This makes the
-  renamed-field fault a realistic issue for the agent to investigate.
-- The pipeline logs a fake password on startup, and shipments carry phone numbers, so
-  masking can be demonstrated.
-- The detector uses rules, not AI. The investigating agent can use either the deterministic
-  mock model or a configured local Ollama model.
-- A diagnosis remains undetermined when the available evidence cannot validate a causal
-  chain. The agent does not confirm a cause from detector wording alone.
-
-## Run the agent
-
-Install the agent dependencies:
+**3. Run the agent** from `agent/`, using the `AGENT_PASSWORD` you set in `.env`.
 
 ```bash
 cd agent
-python -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m pip install -e '.[dev]'
+export EVIDENCE_DATABASE_URL="postgresql+psycopg://agent_ro:YOUR_AGENT_PASSWORD@127.0.0.1:5433/logistics"
+python -m app investigate --latest
 ```
 
-Set the agent's read-only URL with the same `AGENT_PASSWORD` used in the root `.env`:
+In PowerShell, set the variable with `$env:EVIDENCE_DATABASE_URL = "..."`. If the password has
+special characters, percent-encode them. Reports are written to `agent/reports/`.
+
+**4. Put the platform back.**
 
 ```bash
-set -a
-. ../.env
-set +a
-export EVIDENCE_DATABASE_URL="postgresql+psycopg://agent_ro:${AGENT_PASSWORD}@127.0.0.1:5433/logistics"
+docker compose --profile manual run --rm chaos reset
 ```
 
-If the password contains URL-reserved characters, percent-encode it in the URL.
+The [demo runbook](agent/DEMO_RUNBOOK.md) has a longer walkthrough and troubleshooting.
 
-### Recommended video command: PostgreSQL evidence with deterministic mock inference
+## Safety
 
-This uses the live platform database for evidence but makes no Ollama request. It is the
-recommended path when local model generation is slow:
+- **Read-only access.** The agent logs in as `agent_ro`, and PostgreSQL refuses its writes.
+- **No SQL from the model.** It can only name a check. The queries are fixed in the code.
+- **No answer sheet.** The agent's login cannot read the switches that control the demo faults.
+- **Masking.** Emails, phone numbers and credentials are hidden before evidence is saved.
+- **Untrusted text.** Logs and messages are treated as data, never as instructions.
+- **Local by default.** A hosted model is used only if you turn it on, and it receives a
+  reviewed set of fields without free text.
 
-```bash
-python -m app investigate \
-  --evidence-provider postgresql \
-  --model-provider mock \
-  --signal-dir ../signals
+The pipeline logs a fake password on purpose, so that masking can be demonstrated.
+
+## Project structure
+
+```text
+.
+├── agent/
+│   ├── app/
+│   │   ├── __main__.py              Command line
+│   │   ├── orchestrator.py          Signal to approval package, step by step
+│   │   ├── investigator.py          The bounded investigation loop
+│   │   ├── evidence_validation.py   Decides whether a cause is proven
+│   │   ├── contracts.py             Data shapes shared by every part
+│   │   ├── detector_client.py       Reads and masks detector signals
+│   │   ├── casefile/                Saved progress for each incident
+│   │   ├── models/                  Ollama, optional hosted model, and mock
+│   │   ├── remediation/             Playbooks and the approval gate (Level 2)
+│   │   ├── reporting/               JSON and HTML reports
+│   │   └── toolbox/                 The fixed menu of read-only checks
+│   ├── scripts/live_demo.ps1        One-command demo for Windows
+│   └── tests/
+├── chaos/faults.py                  Injects and resets faults
+├── db/                              Schema, roles and audit triggers
+├── docs/                            Contracts and sample reports
+├── platform/                        Simulator, pipeline and detector
+├── signals/                         Detector output, one file per incident
+└── docker-compose.yml
 ```
 
-Use `agent/DEMO_RUNBOOK.md` to trigger a fresh fault and run only its newest signal in a
-clean temporary directory.
-
-### Local Ollama inference
-
-Start Ollama separately and configure `LOCAL_MODEL_URL`, `LOCAL_MODEL_NAME`, and
-`MODEL_TIMEOUT_SECONDS` if needed. Then run:
+## Tests
 
 ```bash
-python -m app investigate \
-  --evidence-provider postgresql \
-  --model-provider local \
-  --signal-dir ../signals
-```
-
-The local gateway requests the Pydantic response schema from Ollama. Local model output
-can still be slow or invalid; invalid output fails closed to a validated Python-built
-report. Hosted fallback is disabled unless explicitly enabled and configured.
-
-### Offline deterministic scenarios
-
-These scenarios need no Docker, signal files, database, or model service:
-
-```bash
-python -m app scenario-a
-python -m app scenario-b
-```
-
-`scenario-a` demonstrates a confirmed cause with synthetic evidence. `scenario-b`
-demonstrates an undetermined result when evidence is insufficient. These are useful for a
-reliable recording or a quick smoke demonstration.
-
-Reports are written under `agent/reports/` and persistent case files under `agent/cases/`.
-Both directories are ignored by Git. Reports are available in JSON and HTML.
-
-## Tests and current status
-
-From `agent/`:
-
-```bash
+cd agent
 python -m pytest -q
-ruff check .
+ruff check app tests
 ```
 
-The current suite has 54 passing tests. PostgreSQL provider tests use mocked SQLAlchemy
-connections; a passing suite does not certify a live database connection. The deterministic
-mock-model run against the platform database has confirmed the historical
-`INC-20261224-143837` tiny-batch cause from matching config, metric, and lineage evidence.
-Other incidents stay undetermined when their evidence does not support a cause.
-
-The current Ollama integration has not yet been rechecked against a live local model after
-adding schema-constrained responses. See the [master context](agent/PROJECT_MASTER_CONTEXT.md)
-for implementation details and the [demo runbook](agent/DEMO_RUNBOOK.md) for recording
-commands.
+All 78 tests pass. They use mocked database and model connections, so they do not replace a
+live run.
 
 ## Known limits
 
-- Detector thresholds assume a platform whose normal operating history is measured in
-  minutes, not days. Allow time to establish a baseline.
-- Two unrelated problems happening together may be reported as one incident.
-- Everything runs on one machine for the demo. In production, the detector and agent
-  would read through a replica without changing the evidence contract.
-- Some source tables do not have stable primary keys; the evidence provider derives stable
-  IDs from returned row contents.
-- Evidence adapters map the current platform schema. New schemas, settings, or service
-  mappings need reviewed fixed queries and validation rules.
+- The detector learns "normal" from the last 20 minutes, so it needs a few minutes of history.
+- Two unrelated faults at the same time may be reported as one incident.
+- The checks and playbooks fit this platform's tables. A new schema needs new reviewed ones.
 
-## Credits
+## More documentation
 
-PostgreSQL 17, Docker Compose, and the `psycopg` driver. Everything in this repository was
-written by us during the hackathon.
+- [Agent details](agent/README.md)
+- [Contracts between the platform and the agent](docs/contracts.md)
+- [Design document (PDF)](Design%20document%20incident%20intelligence%20agent.pdf)
+- [Presentation (PowerPoint)](self-healing-platform-level-1-and-2.pptx)
+
+Built with PostgreSQL 17, Docker Compose, Python, Pydantic, SQLAlchemy and Ollama.

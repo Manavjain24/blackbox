@@ -1,6 +1,7 @@
 """Deterministic, structured validation of proposed causal chains."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
@@ -23,6 +24,11 @@ class EvidenceAssessment:
     conflicting: bool
     reasons: list[str]
     strategy: str | None = None
+    # Wording built from the evidence itself. Confirmed causes are reported with this
+    # sentence, never with the model's free text.
+    verified_statement: str | None = None
+    # The recorded change that carries a valid claim, if the cause is a change.
+    accused_id: UUID | None = None
 
 
 class EvidenceRelevanceValidator:
@@ -30,16 +36,35 @@ class EvidenceRelevanceValidator:
 
     FAILURE = {"failed", "failure", "error", "timed_out", "aborted", "cancelled"}
     SUCCESS = {"success", "succeeded", "completed", "ok"}
+    # Ordinary words a failure-propagation claim may use besides words from its evidence.
+    CLAIM_WORDS = frozenset(
+        "a an the and or of in on at by to from for with as so that this which its it was were "
+        "is are be been has have had not no then than when while after before because due thus "
+        "therefore led leading leads resulted resulting result caused causes causing cause made "
+        "making stopped stopping stop prevented preventing blocked blocking broke breaking broken "
+        "failed failing fails fail failure failures outage error errors unavailable down stale "
+        "stalled delayed delay late lag lagging missing anomaly issue problem job jobs pipeline "
+        "pipelines service services execution run runs upstream downstream dependent dependency "
+        "depends data dataset table tables output input updates update updated new rows recent "
+        "root likely turn first later subsequent subsequently also both".split()
+    )
 
     def __init__(self, minimum_support_categories: int = 2) -> None:
+        """Set how many kinds of supporting evidence the policy expects."""
         if minimum_support_categories < 1:
             raise ValueError("minimum support categories must be positive")
         self.minimum_support_categories = minimum_support_categories
 
     def assess(self, hypothesis: Hypothesis, evidence: list[Evidence]) -> EvidenceAssessment:
+        """Decide whether the cited evidence proves the claim.
+
+        Each strategy is one reviewed pattern of cause and effect. The first that fits
+        wins; if none fits, or evidence contradicts it, the cause is not confirmed.
+        """
         by_id = {item.id: item for item in evidence}
         refs = list(dict.fromkeys(hypothesis.supporting_evidence_ids))
         contradict_refs = list(dict.fromkeys(hypothesis.contradicting_evidence_ids))
+        # An invented citation is an error, not weak evidence.
         unknown = (set(refs) | set(contradict_refs)) - by_id.keys()
         if unknown:
             raise EvidenceReferenceError(
@@ -54,9 +79,24 @@ class EvidenceRelevanceValidator:
             ("upstream_failure_to_downstream_pipeline_failure", self._upstream_chain),
             ("freshness_anomaly_with_upstream_execution", self._freshness_chain),
         )
-        strategy = next((name for name, check in strategies if check(statement, cited)), None)
+        # Lineage is fixed platform structure, so it need not be cited to be used.
+        cited_ids = {item.id for item in cited}
+        considered = cited + [item for item in evidence if item.id not in cited_ids
+                              and item.category == EvidenceCategory.LINEAGE]
+        strategy = verified = accused = None
+        for name, check in strategies:
+            verified = check(statement, considered)
+            if verified:
+                strategy = name
+                # The one cited change that carries this claim; others, such as the later
+                # repair or an earlier cycle, are history rather than the accused change.
+                others = [item for item in considered
+                          if item.category != EvidenceCategory.CONFIGURATION]
+                accused = next((change for change in self._newest_first(considered)
+                                if check(statement, [change, *others])), None)
+                break
         conflicts = [by_id[item_id] for item_id in contradict_refs]
-        conflicts.extend(self._contradictions(cited, evidence))
+        conflicts.extend(self._contradictions(cited, evidence, accused))
         conflicts = list({item.id: item for item in conflicts}.values())
         # Any explicitly cited contradiction is material. Discovered contradictions are
         # included only when they concern the same run, setting, permission or target.
@@ -72,11 +112,14 @@ class EvidenceRelevanceValidator:
             contradicting_ids=[item.id for item in conflicts],
             has_relevant_support=bool(relevant), causal_chain_valid=valid,
             conflicting=bool(conflicts), reasons=reasons, strategy=strategy,
+            verified_statement=verified if valid else None,
+            accused_id=accused.id if valid and accused else None,
         )
 
 
     @classmethod
     def _structurally_relevant(cls, item: Evidence) -> bool:
+        """Whether an item has the fields its category needs to support any claim."""
         c = item.content
         if item.category == EvidenceCategory.CONFIGURATION:
             return bool(cls._first(c, "setting", "parameter", "config_key")
@@ -105,8 +148,13 @@ class EvidenceRelevanceValidator:
         return False
 
     @classmethod
-    def _configuration_metric_chain(cls, claim: str, items: list[Evidence]) -> bool:
-        changes = [item for item in items if item.category == EvidenceCategory.CONFIGURATION]
+    def _configuration_metric_chain(cls, claim: str, items: list[Evidence]) -> str | None:
+        """A setting was lowered, then a metric that depends on it got worse.
+
+        Needs the setting named in the claim, the change before the measurement, lineage
+        between the two jobs, and scans down 20% or lateness up 10 points.
+        """
+        changes = cls._newest_first(items)
         measurements = [item for item in items if item.category == EvidenceCategory.METRICS]
         lineages = [item for item in items if item.category == EvidenceCategory.LINEAGE]
         for change in changes:
@@ -140,13 +188,21 @@ class EvidenceRelevanceValidator:
                     and late_now >= late_base + 10
                     and any(word in claim for word in ("late", "lateness", "delay"))
                 )
-                if scan_regressed or lateness_regressed:
-                    return True
-        return False
+                place = cls._first(m, "hub") or metric_job
+                if scan_regressed:
+                    return (f"Changing {setting} from {c['before']} to {c['after']} caused scans "
+                            f"per minute at {place} to drop from about {scan_base:.0f} "
+                            f"to {scan_now:.0f}.")
+                if lateness_regressed:
+                    return (f"Changing {setting} from {c['before']} to {c['after']} caused late "
+                            f"parcels at {place} to rise from about {late_base:.0f}% "
+                            f"to {late_now:.0f}%.")
+        return None
 
     @classmethod
-    def _configuration_chain(cls, claim: str, items: list[Evidence]) -> bool:
-        changes = [x for x in items if x.category == EvidenceCategory.CONFIGURATION]
+    def _configuration_chain(cls, claim: str, items: list[Evidence]) -> str | None:
+        """A setting changed, then the same job failed with an error related to that setting."""
+        changes = cls._newest_first(items)
         failures = [x for x in items if x.category == EvidenceCategory.PIPELINE_HISTORY]
         for change in changes:
             c = change.content
@@ -169,11 +225,14 @@ class EvidenceRelevanceValidator:
                     continue
                 detail = cls._first(f, "failure_reason", "failure_detail", "error_code", "error")
                 if detail and cls._related_detail(setting, detail, claim):
-                    return True
-        return False
+                    target = cls._first(f, "job", "service", "dataset") or "pipeline"
+                    return (f"Changing {setting} from {before} to {after} caused the {target} "
+                            f"pipeline failure ({detail}).")
+        return None
 
     @classmethod
-    def _upstream_chain(cls, claim: str, items: list[Evidence]) -> bool:
+    def _upstream_chain(cls, claim: str, items: list[Evidence]) -> str | None:
+        """One job failed, then a job that depends on it failed for a different reason."""
         runs = [x for x in items if x.category == EvidenceCategory.PIPELINE_HISTORY]
         lineages = [x for x in items if x.category == EvidenceCategory.LINEAGE]
         for upstream in runs:
@@ -194,16 +253,64 @@ class EvidenceRelevanceValidator:
                 if (downstream.id != upstream.id and d_time and cls._failed(d)
                         and u_time < d_time and relation_valid and d_service != u_service
                         and detail and cls._identifies(claim, u_service)
-                        and cls._identifies(claim, d_service)):
-                    return True
-        return False
+                        and cls._identifies(claim, d_service)
+                        and not cls._shared_direct_cause(u, d)
+                        and cls._claim_grounded(claim, (upstream, downstream))):
+                    reason = cls._failure_detail(u)
+                    return (f"The {u_service} failure{f' ({reason})' if reason else ''} caused "
+                            f"the downstream {d_service} failure ({detail}).")
+        return None
+
+    @classmethod
+    def _failure_detail(cls, content: dict) -> str | None:
+        """Return the recorded reason for a failure, whichever field holds it."""
+        return cls._first(content, "failure_reason", "failure_detail", "error_code", "error")
+
+    @classmethod
+    def _shared_direct_cause(cls, upstream: dict, downstream: dict) -> bool:
+        """Two jobs failing with one identical error share a cause; neither caused the other."""
+        first, second = cls._failure_detail(upstream), cls._failure_detail(downstream)
+        return bool(first and second and first.lower() == second.lower()) or (
+            cls._access_denied(downstream)
+        )
+
+    @classmethod
+    def _claim_grounded(cls, claim: str, items: tuple[Evidence, ...]) -> bool:
+        """Reject claims naming causes that appear nowhere in the evidence behind them."""
+        known = " ".join(
+            f"{item.summary} {' '.join(str(value) for value in item.content.values())}"
+            for item in items
+        )
+        allowed = cls.CLAIM_WORDS | set(cls._words(known))
+        return all(word in allowed or word.isdigit() for word in cls._words(claim))
+
+    @staticmethod
+    def _words(value: str) -> list[str]:
+        """Split text into lower-case words and numbers."""
+        return re.findall(r"[a-z0-9]+", value.lower())
+
+    @classmethod
+    def _newest_first(cls, items: list[Evidence]) -> list[Evidence]:
+        """Return the recorded changes, latest first."""
+        oldest = datetime.min.replace(tzinfo=UTC)
+        return sorted(
+            (item for item in items if item.category == EvidenceCategory.CONFIGURATION),
+            key=lambda item: cls._change_time(item.content) or oldest, reverse=True,
+        )
+
+    @classmethod
+    def _change_time(cls, content: dict) -> datetime | None:
+        """Return when a change was made."""
+        return cls._time(content, "changed_at", "change_time", "timestamp")
 
 
     @classmethod
     def _lineage_connects(cls, lineages: list[Evidence], downstream: str | None,
                           upstream: str | None) -> bool:
+        """Whether downstream reads from upstream, directly or through other components."""
         if not downstream or not upstream:
             return False
+        # Walk the "reads from" graph, remembering visited nodes in case it has a loop.
         graph: dict[str, set[str]] = {}
         for item in lineages:
             component = cls._first(item.content, "component")
@@ -227,12 +334,14 @@ class EvidenceRelevanceValidator:
 
     @staticmethod
     def _lineage_node(value: str) -> str:
+        """Drop the 'job:' prefix so that lineage names match job names."""
         if value.startswith("job:"):
             return value.removeprefix("job:")
         return value
 
     @classmethod
     def _change_matches_claim(cls, claim: str, before: object, after: object) -> bool:
+        """Whether a claimed increase or decrease matches the recorded values."""
         before_number, after_number = cls._number(before), cls._number(after)
         decreases = ("reduction", "decrease", "decreased", "lowered", "shortened")
         increases = ("increase", "increased", "raised", "extended")
@@ -245,8 +354,9 @@ class EvidenceRelevanceValidator:
         return True
 
     @classmethod
-    def _permission_chain(cls, claim: str, items: list[Evidence]) -> bool:
-        changes = [x for x in items if x.category == EvidenceCategory.CONFIGURATION]
+    def _permission_chain(cls, claim: str, items: list[Evidence]) -> str | None:
+        """Access was reduced, then a job was refused access to that same resource."""
+        changes = cls._newest_first(items)
         runs = [x for x in items if x.category == EvidenceCategory.PIPELINE_HISTORY]
         for change in changes:
             c = change.content
@@ -264,26 +374,53 @@ class EvidenceRelevanceValidator:
             for run in runs:
                 f = run.content
                 when = cls._failure_time(f)
-                failure_type = str(f.get("failure_type", "")).lower()
-                error_code = str(f.get("error_code", "")).lower()
-                failure_detail = str(f.get("failure_reason", "")).lower()
-                denied = failure_type in {"access_denied", "permission_denied"}
-                denied |= error_code in {"403", "access_denied", "permission_denied"}
-                denied |= "access denied" in failure_detail or "permission denied" in failure_detail
-                if (cls._failed(f) and denied and when and changed < when
-                        and cls._same_target(c, f)
+                same_resource = cls._same_target(c, f) and (not resource or cls._first(
+                    f, "resource", "dataset", "service", "job"
+                ) == resource)
+                if (cls._failed(f) and cls._access_denied(f) and when and changed < when
+                        and (same_resource or cls._denied_table(c, f))
                         and (not principal or cls._first(
                             f, "principal", "role", "subject"
                         ) == principal)
-                        and (not resource or cls._first(
-                            f, "resource", "dataset", "service", "job"
-                        ) == resource)
-                        and ("permission" in claim or "access" in claim)):
-                    return True
-        return False
+                        and any(word in claim for word in (
+                            "permission", "access", "revok", "privilege", "grant"))):
+                    jobs = sorted({
+                        name for other in runs
+                        if cls._failed(other.content) and cls._access_denied(other.content)
+                        and (cls._denied_table(c, other.content)
+                             or cls._same_target(c, other.content))
+                        and (name := cls._first(other.content, "job", "service", "dataset"))
+                    })
+                    target = cls._first(c, "resource_table", "resource", "dataset", "service")
+                    who = cls._first(c, "grantee", "principal", "role", "subject")
+                    return (f"Access to {target or 'the resource'}"
+                            f"{f' for {who}' if who else ''} was reduced from {before} to "
+                            f"{after}, so {' and '.join(jobs) or 'the pipeline'} failed with "
+                            "permission denied.")
+        return None
 
     @classmethod
-    def _freshness_chain(cls, claim: str, items: list[Evidence]) -> bool:
+    def _access_denied(cls, content: dict) -> bool:
+        """Whether a run failed because it was refused access."""
+        codes = {"access_denied", "permission_denied"}
+        detail = str(content.get("failure_reason", "")).lower()
+        return (str(content.get("failure_type", "")).lower() in codes
+                or str(content.get("error_code", "")).lower() in codes | {"403"}
+                or "access denied" in detail or "permission denied" in detail)
+
+    @classmethod
+    def _denied_table(cls, change: dict, failure: dict) -> bool:
+        """The database names the table it refused; match it to the table that was changed."""
+        table = cls._first(change, "resource_table")
+        if not table:
+            return False
+        name = re.escape(table.rsplit(".", 1)[-1].lower())
+        return re.search(rf"(?<!\w){name}(?!\w)",
+                         str(failure.get("failure_reason", "")).lower()) is not None
+
+    @classmethod
+    def _freshness_chain(cls, claim: str, items: list[Evidence]) -> str | None:
+        """Data is stale, and the last run of the job behind it is old enough to explain that."""
         freshness = [x for x in items if x.category == EvidenceCategory.DATA_FRESHNESS]
         runs = [x for x in items if x.category == EvidenceCategory.PIPELINE_HISTORY]
         for anomaly in freshness:
@@ -306,12 +443,20 @@ class EvidenceRelevanceValidator:
                 )
                 if (run_time and run_target == target and execution_age >= expected
                         and status in cls.FAILURE | cls.SUCCESS
-                        and cls._identifies(claim, target)):
-                    return True
-        return False
+                        and cls._identifies(claim, target)
+                        and cls._claim_grounded(claim, (anomaly, run))):
+                    return (f"The last related {target} execution ({status}) left its output "
+                            f"{lag:.0f} minutes stale.")
+        return None
 
     @classmethod
-    def _contradictions(cls, cited: list[Evidence], all_items: list[Evidence]) -> list[Evidence]:
+    def _contradictions(cls, cited: list[Evidence], all_items: list[Evidence],
+                        accused: Evidence | None = None) -> list[Evidence]:
+        """Find evidence that disagrees with what was cited.
+
+        This covers opposite outcomes for one run, a different change to the same setting
+        or permission, and a healthy reading for a hub said to be unhealthy.
+        """
         found = []
         for item in cited:
             c = item.content
@@ -325,7 +470,8 @@ class EvidenceRelevanceValidator:
                     if ((cls._failed(c) and other_status in cls.SUCCESS)
                             or (status in cls.SUCCESS and cls._failed(other.content))):
                         found.append(other)
-            if item.category == EvidenceCategory.CONFIGURATION:
+            if item.category == EvidenceCategory.CONFIGURATION and (
+                    accused is None or item.id == accused.id):
                 setting = cls._first(c, "setting", "parameter", "config_key")
                 principal = cls._first(c, "principal", "role", "subject")
                 is_permission = c.get("permission_change") is True
@@ -340,7 +486,8 @@ class EvidenceRelevanceValidator:
                     )
                     if (other.id != item.id and other.category == item.category
                             and (same_setting or same_permission)
-                            and c.get("after") != other.content.get("after")):
+                            and c.get("after") != other.content.get("after")
+                            and cls._undone_before_symptom(item, other, cited, all_items)):
                         found.append(other)
             if item.category == EvidenceCategory.METRICS:
                 hub = item.content.get("hub")
@@ -368,7 +515,40 @@ class EvidenceRelevanceValidator:
         return found
 
     @classmethod
+    def _undone_before_symptom(cls, item: Evidence, other: Evidence, cited: list[Evidence],
+                               all_items: list[Evidence]) -> bool:
+        """Whether a differing change was in force at the symptom.
+
+        A repair made after the symptom, or an older change already replaced, does not
+        contradict the cause. Unknown times stay contradictory, the cautious answer.
+        """
+        changed, other_changed = cls._change_time(item.content), cls._change_time(other.content)
+        symptoms = [
+            when for entry in cited
+            if (when := cls._time(entry.content, "observed_at", "measured_at", "timestamp")
+                if entry.category == EvidenceCategory.METRICS
+                else cls._failure_time(entry.content)
+                if entry.category == EvidenceCategory.PIPELINE_HISTORY
+                and cls._failed(entry.content) else None)
+        ]
+        if not changed or not other_changed or not symptoms:
+            return True
+        symptom = max(symptoms)
+        if other_changed > symptom:
+            return False
+        setting = cls._first(item.content, "setting", "parameter", "config_key")
+        in_force = [
+            (when, entry.content.get("after")) for entry in all_items
+            if entry.category == EvidenceCategory.CONFIGURATION
+            and (entry.id in {item.id, other.id} or (setting and setting == cls._first(
+                entry.content, "setting", "parameter", "config_key")))
+            and (when := cls._change_time(entry.content)) and when <= symptom
+        ]
+        return not in_force or max(in_force, key=lambda pair: pair[0])[1] != item.content["after"]
+
+    @classmethod
     def _same_target(cls, a: dict, b: dict, *, allow_service_difference: bool = False) -> bool:
+        """Whether two records name the same job, dataset, resource or service."""
         keys = ("job", "dataset", "resource", "service")
         shared = [(a.get(key), b.get(key)) for key in keys if a.get(key) and b.get(key)]
         if not shared:
@@ -380,16 +560,19 @@ class EvidenceRelevanceValidator:
 
     @classmethod
     def _failure_time(cls, content: dict) -> datetime | None:
+        """Return the best available time for a run's outcome."""
         return cls._time(
             content, "failed_at", "finished_at", "completed_at", "started_at", "timestamp"
         )
 
     @classmethod
     def _failed(cls, content: dict) -> bool:
+        """Whether a run ended in failure."""
         return str(content.get("status", "")).lower().replace(" ", "_") in cls.FAILURE
 
     @staticmethod
     def _time(content: dict, *keys: str) -> datetime | None:
+        """Return the first field that holds a valid time, in UTC."""
         for key in keys:
             raw = content.get(key)
             if isinstance(raw, datetime):
@@ -408,6 +591,7 @@ class EvidenceRelevanceValidator:
 
     @staticmethod
     def _first(content: dict, *keys: str) -> str | None:
+        """Return the first field that holds non-empty text."""
         for key in keys:
             value = content.get(key)
             if isinstance(value, str) and value.strip():
@@ -416,19 +600,23 @@ class EvidenceRelevanceValidator:
 
     @staticmethod
     def _identifies(claim: str, value: str) -> bool:
+        """Whether the claim names this value, ignoring underscores and hyphens."""
         normalized = value.lower().replace("_", " ").replace("-", " ")
         return normalized in claim.replace("_", " ").replace("-", " ")
 
     @staticmethod
     def _setting_identified(claim: str, setting: str) -> bool:
+        """Whether the claim names this setting, as an identifier or in plain words."""
         ignored = {"seconds", "second", "minutes", "minute", "count", "value"}
-        terms = [part for part in setting.lower().replace("_", " ").replace("-", " ").split()
-                 if part not in ignored]
-        normalized_claim = claim.lower().replace("_", " ").replace("-", " ").split()
-        return bool(terms) and all(term in normalized_claim for term in terms)
+        # "ingest.batch_size" may be written as "ingest.batch_size" or "batch size".
+        name = setting.lower().rsplit(".", 1)[-1]
+        terms = [part for part in re.findall(r"[a-z0-9]+", name) if part not in ignored]
+        claim_words = set(re.findall(r"[a-z0-9]+", claim.lower()))
+        return bool(terms) and all(term in claim_words for term in terms)
 
     @classmethod
     def _related_detail(cls, setting: str, detail: str, claim: str) -> bool:
+        """Whether the setting and the error message share a word."""
         # Establish the failure mechanism from structured setting and failure detail;
         # claim text only identifies the asserted parameter, it is not causal proof.
         setting_terms = set(setting.lower().replace("_", " ").split())
@@ -437,6 +625,7 @@ class EvidenceRelevanceValidator:
 
     @staticmethod
     def _permission_reduced(before: object, after: object) -> bool:
+        """Whether access went down, for example from read to none."""
         rank = {"none": 0, "denied": 0, "read": 1, "read_only": 1, "write": 2, "admin": 3}
         return (
             isinstance(before, str) and isinstance(after, str)
@@ -446,12 +635,14 @@ class EvidenceRelevanceValidator:
 
     @staticmethod
     def _number(value: object) -> float | None:
+        """Return a number as a float. True and False do not count as numbers."""
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
         return None
 
     @staticmethod
     def mentions_configuration_change(statement: str) -> bool:
+        """Whether a statement talks about a setting or permission."""
         words = statement.lower()
         return any(
             word in words

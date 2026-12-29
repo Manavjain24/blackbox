@@ -20,10 +20,13 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class ReporterModel(Protocol):
+    """Anything that can draft a report."""
+
     def generate(self, role: ModelRole, payload: dict[str, Any], response_type: type[T]) -> T: ...
 
 
 def baseline_report(case: CaseFile, result: InvestigationResult) -> IncidentReport:
+    """Build the full report in Python, using only the case file and the result."""
     confirmed = result.root_cause is not None
     rejected = [item.statement for item in result.hypotheses
                 if item.status == HypothesisStatus.REFUTED]
@@ -74,6 +77,7 @@ def baseline_report(case: CaseFile, result: InvestigationResult) -> IncidentRepo
 
 
 def _causal_chain(case: CaseFile, supporting_ids: set) -> list[str]:
+    """Describe, in order, how the change led to the symptom."""
     evidence = [item for item in case.evidence if item.id in supporting_ids]
     configs = [item for item in evidence if item.category.value == "configuration"]
     pipelines = [item for item in evidence if item.category.value == "pipeline_history"]
@@ -86,7 +90,14 @@ def _causal_chain(case: CaseFile, supporting_ids: set) -> list[str]:
             f"{setting} changed from {config.content.get('before')} "
             f"to {config.content.get('after')} before the related execution."
         )
-    if len(pipelines) > 1:
+    failed = {
+        str(item.content.get("job")): item.content.get("failure_reason") for item in pipelines
+        if item.content.get("job") and item.content.get("status") == "failed"
+    }
+    if configs and failed:
+        chain.extend(f"Job {job} then failed: {reason or 'no reason recorded'}."
+                     for job, reason in sorted(failed.items()))
+    elif len(pipelines) > 1 and len(failed) > 1:
         upstream, downstream = pipelines[0], pipelines[1]
         chain.append(
             f"The {upstream.content.get('job', 'upstream')} execution failed before the "

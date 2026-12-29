@@ -16,12 +16,16 @@ class DeterministicMockModel:
     name = "deterministic-mock"
 
     def complete_json(self, role: ModelRole, payload: dict[str, Any]) -> dict[str, Any]:
+        """Answer a role with fixed rules."""
         if role == ModelRole.INVESTIGATOR:
             return self._investigate(payload)
         if role == ModelRole.CHECK_SELECTOR:
             return self._select(payload)
         if role == ModelRole.REPORTER:
             return self._report(payload)
+        if role == ModelRole.REMEDIATION_PLANNER:
+            return {"option": payload["options"][0]["id"],
+                    "reason": "It returns the setting to its last known good value."}
         raise ValueError(f"unsupported model role: {role}")
 
     def generate(self, role: ModelRole, payload: dict[str, Any], response_type: type[T]) -> T:
@@ -30,6 +34,7 @@ class DeterministicMockModel:
 
     @staticmethod
     def _investigate(payload: dict[str, Any]) -> dict[str, Any]:
+        """Propose a cause by matching known patterns. The validator still has to agree."""
         evidence = payload.get("evidence", [])
         configuration_items = [
             item for item in evidence
@@ -43,8 +48,28 @@ class DeterministicMockModel:
             item for item in evidence
             if isinstance(item, dict) and item.get("category") == "lineage"
         ]
+        denied_runs = [
+            item for item in evidence
+            if isinstance(item, dict) and item.get("category") == "pipeline_history"
+            and "permission denied" in str(item.get("content", {}).get("failure_reason")).lower()
+        ]
         for change in configuration_items:
             content = change.get("content", {})
+            if content.get("permission_change") is True and content.get("after") == "none":
+                if denied_runs:
+                    return {"hypotheses": [{
+                        "statement": (
+                            f"Revoking permission on {content.get('resource_table')} caused "
+                            "the pipeline jobs to fail."
+                        ),
+                        "rationale": "Runs were denied access after the audited permission change.",
+                        "confidence": 0.91,
+                        "supporting_evidence_ids": [
+                            change["id"], *(item["id"] for item in denied_runs)
+                        ],
+                        "contradicting_evidence_ids": [],
+                    }]}
+                continue
             before, after = content.get("before"), content.get("after")
             setting = content.get("setting")
             if (not isinstance(before, (int, float)) or isinstance(before, bool)
@@ -107,6 +132,7 @@ class DeterministicMockModel:
 
     @staticmethod
     def _select(payload: dict[str, Any]) -> dict[str, Any]:
+        """Pick the first useful check that has not been run."""
         available = payload.get("permitted_checks", [])
         evidence = payload.get("evidence", [])
         completed = {item.get("category") for item in evidence if isinstance(item, dict)}
@@ -124,4 +150,5 @@ class DeterministicMockModel:
 
     @staticmethod
     def _report(payload: dict[str, Any]) -> dict[str, Any]:
+        """Return the report unchanged."""
         return dict(payload.get("report", {}))

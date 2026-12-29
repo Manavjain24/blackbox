@@ -25,26 +25,39 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class ModelClient(Protocol):
+    """Anything that can answer a role with a validated response: the gateway or the mock."""
+
     def generate(self, role: ModelRole, payload: dict[str, Any], response_type: type[T]) -> T: ...
 
 
 class HypothesisResponse(BaseModel):
+    """The model's answer when asked what caused the incident."""
+
     hypotheses: list[Hypothesis] = Field(default_factory=list, max_length=12)
 
 
 class CheckSelection(BaseModel):
+    """The model's answer when asked which check to run next. None means no check would help."""
+
     category: EvidenceCategory | None = None
     reason: str = Field(default="", max_length=1000)
 
 
 class Investigator:
+    """Collect evidence, ask for a cause, test it, and repeat within fixed limits."""
+
     def __init__(self, toolbox: EvidenceToolbox, model: ModelClient, *, max_rounds: int = 4,
                  max_tool_calls: int = 6, min_confidence: float = 0.85,
-                 minimum_support_categories: int = 2, store: CaseFileStore | None = None) -> None:
+                 minimum_support_categories: int = 2, store: CaseFileStore | None = None,
+                 initial_checks: tuple[EvidenceCategory, ...] = (
+                     EvidenceCategory.PIPELINE_HISTORY, EvidenceCategory.DATA_FRESHNESS,
+                 )) -> None:
+        """Set the limits and the confidence that a confirmed cause must reach."""
         if max_rounds < 0 or max_tool_calls < 0:
             raise ValueError("investigation limits cannot be negative")
         if not 0 <= min_confidence <= 1 or minimum_support_categories < 1:
             raise ValueError("invalid confidence policy")
+        self.initial_checks = initial_checks
         self.toolbox, self.model, self.max_rounds = toolbox, model, max_rounds
         self.max_tool_calls, self.min_confidence = max_tool_calls, min_confidence
         self.minimum_support_categories, self.store = minimum_support_categories, store
@@ -53,6 +66,11 @@ class Investigator:
     def investigate(
         self, incident: Incident, case: CaseFile | None = None
     ) -> tuple[InvestigationResult, CaseFile]:
+        """Investigate one incident and return the result with its case file.
+
+        The loop ends when a cause is confirmed, no useful check is left, or a limit is
+        reached. A model or database failure ends it safely, without a diagnosis.
+        """
         if case is None:
             state = InvestigationState(incident_id=incident.id, status=InvestigationStatus.RUNNING,
                                        budget_total=self.max_tool_calls)
@@ -108,6 +126,7 @@ class Investigator:
                 self._evaluate(case)
                 self._save(case)
         except (ModelProviderError, ToolExecutionError, EvidenceReferenceError, ValueError) as exc:
+            # Keep only safe details, such as the SQLSTATE. Raw errors can hold private data.
             message = str(exc)
             sqlstate = re.search(r"\bSQLSTATE ([0-9A-Z]{5}|unknown)\b", message)
             driver_error = re.search(
@@ -145,6 +164,7 @@ class Investigator:
                 if state.tool_calls >= self.max_tool_calls
                 else InvestigationStatus.UNDETERMINED
             )
+            # An unproven cause is never reported as more likely than not.
             confidence = min(best.confidence, 0.49) if best else 0.0
         state.status, state.diagnosis, state.confidence = status, diagnosis, confidence
         state.updated_at = datetime.now(UTC)
@@ -160,7 +180,8 @@ class Investigator:
         return result, case
 
     def _collect_initial(self, case: CaseFile) -> None:
-        for category in (EvidenceCategory.PIPELINE_HISTORY, EvidenceCategory.DATA_FRESHNESS):
+        """Run the opening checks, skipping any that a resumed case already has."""
+        for category in self.initial_checks:
             if (
                 category in case.state.completed_checks
                 or case.state.tool_calls >= self.max_tool_calls
@@ -169,6 +190,7 @@ class Investigator:
             self._collect(case, category)
 
     def _collect(self, case: CaseFile, category: EvidenceCategory) -> None:
+        """Run one permitted check and add its results to the case."""
         state = case.state
         if category not in self.toolbox.allowed:
             raise ValueError("check category is not allowlisted")
@@ -176,6 +198,7 @@ class Investigator:
             raise ValueError("duplicate evidence check is not permitted")
         if state.tool_calls >= self.max_tool_calls:
             raise ToolExecutionError("maximum tool call budget exhausted")
+        # Count the call before making it, so that a failed check also uses the budget.
         state.tool_calls += 1
         state.budget_used = state.tool_calls
         state.completed_checks.append(category)
@@ -195,6 +218,7 @@ class Investigator:
         self._save(case)
 
     def _evaluate(self, case: CaseFile) -> None:
+        """Ask the model for causes, then let the validator decide the status of each one."""
         response = self.model.generate(
             ModelRole.INVESTIGATOR, self._model_payload(case), HypothesisResponse
         )
@@ -211,6 +235,8 @@ class Investigator:
                 hypothesis.confidence = min(hypothesis.confidence, 0.49)
             elif assessment.causal_chain_valid and hypothesis.confidence >= self.min_confidence:
                 hypothesis.status = HypothesisStatus.CONFIRMED
+                # Report what the evidence proves, not how the model phrased it.
+                hypothesis.statement = assessment.verified_statement or hypothesis.statement
             elif assessment.causal_chain_valid:
                 hypothesis.status = HypothesisStatus.SUPPORTED
             else:
@@ -230,10 +256,12 @@ class Investigator:
 
     @staticmethod
     def _is_confirmed(hypotheses: list[Hypothesis]) -> bool:
+        """Whether any cause has been proven."""
         return any(item.status == HypothesisStatus.CONFIRMED for item in hypotheses)
 
     @staticmethod
     def _model_payload(case: CaseFile) -> dict[str, Any]:
+        """Build the view of the case that the model is given."""
         return {
             "incident": {"id": str(case.incident.id), "service": case.incident.service,
                          "severity": case.incident.severity.value,
@@ -248,6 +276,7 @@ class Investigator:
         }
 
     def _save(self, case: CaseFile) -> None:
+        """Save progress, if a store was provided."""
         case.state.updated_at = datetime.now(UTC)
         if self.store:
             self.store.save(case)

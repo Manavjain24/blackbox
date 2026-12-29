@@ -31,6 +31,8 @@ def look(reader):
                               GROUP BY job HAVING count(*) >= 3 AND bool_and(status = 'failed')"""):
         found[f"failing:{row['job']}"] = f"job {row['job']} failed on its last {row['runs']} runs"
 
+    # Each hub's own normal: its median over the last 20 minutes. The latest two minutes are
+    # left out so that a fault in progress does not become part of the normal.
     usual = {}
     for row in reader.rows("""SELECT hub,
                                      percentile_cont(0.5) WITHIN GROUP (ORDER BY scans_last_minute) AS scans,
@@ -44,6 +46,7 @@ def look(reader):
                               FROM logistics.hub_metrics WHERE ts > now() - interval '30 seconds'
                               ORDER BY hub, ts DESC"""):
         normal = usual.get(row["hub"])
+        # Without enough history there is no normal to compare with, so stay quiet.
         if not normal or not normal["scans"]:
             continue
         if row["scans"] < QUIET_HUB * normal["scans"]:
@@ -67,14 +70,17 @@ class Detector:
     """Call step() on a clock. It returns a signal, or None, and nothing else."""
 
     def __init__(self):
+        """Start with no memory: nothing seen, nothing reported."""
         self.seen = Counter()      # how many checks in a row each finding has survived
         self.first_seen = {}       # when each finding was first noticed
         self.reported = set()      # findings already handed over, so we do not repeat ourselves
 
     def step(self, reader):
+        """Run one check. Return a signal the moment a new problem is confirmed, else None."""
         now_findings = look(reader)
         moment = datetime.now(timezone.utc)
 
+        # Rebuilding from the current findings resets the count of anything that recovered.
         self.seen = Counter({key: self.seen[key] + 1 for key in now_findings})
         self.first_seen = {key: self.first_seen.get(key, moment) for key in now_findings}
         self.reported &= set(now_findings)          # forget problems that went away

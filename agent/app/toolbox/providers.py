@@ -7,6 +7,8 @@ from app.contracts import Evidence, EvidenceCategory, Incident
 
 
 class EvidenceProvider(Protocol):
+    """Anything that can supply evidence for one category."""
+
     def collect(self, category: EvidenceCategory, incident: Incident, limit: int,
                 timeout_seconds: float) -> list[Evidence]: ...
 
@@ -15,10 +17,12 @@ class MockEvidenceProvider:
     """Synthetic operational evidence for local development; no real schema assumed."""
 
     def __init__(self, scenario: str = "configuration_change") -> None:
+        """Choose which synthetic story to tell."""
         self.scenario = scenario
 
     def collect(self, category: EvidenceCategory, incident: Incident, limit: int,
                 timeout_seconds: float) -> list[Evidence]:
+        """Return one labelled synthetic item for the category."""
         del timeout_seconds  # Mock calls are synchronous and return immediately.
         service = incident.service
         common = {

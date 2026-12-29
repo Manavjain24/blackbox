@@ -14,3 +14,16 @@ signals/*.json
 agent/cases/
 agent/reports/*.json
 agent/reports/*.html
+
+# Reports copied to the repository root (published samples live in docs/sample-reports/)
+/INC-*.json
+/INC-*.html
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Office lock files
+~$*
